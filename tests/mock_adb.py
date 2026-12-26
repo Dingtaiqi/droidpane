@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Test-only adb executable. No device access."""
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["MOCK_ROOT"])
+args = sys.argv[1:]
+if args[:2] != ["-s", "TEST"]:
+    raise RuntimeError("Unexpected device selector")
+args = args[2:]
+with (root / "commands").open("a") as log:
+    print(*args, file=log)
+if args == ["get-serialno"]:
+    print("TEST")
+elif args == ["get-state"]:
+    print("device")
+elif args[:2] == ["shell", "getprop"]:
+    print("36")
+elif args[:2] == ["shell", "wm"]:
+    print("1080x2340")
+elif args == ["shell", "dumpsys", "display"]:
+    print(" mDisplayInfo=DisplayInfo{displayId 17}")
+elif args[:3] == ["shell", "chmod", "400"]:
+    assert args[-1].endswith(".jar")
+elif args[:3] == ["shell", "rm", "-f"]:
+    assert args[-1].startswith("/data/local/tmp/dl-")
+elif args[:2] == ["forward", "tcp:0"]:
+    assert args[2].startswith("localabstract:dl-")
+    print((root / "port").read_text())
+elif args[:2] == ["forward", "--remove"]:
+    assert args[-1].startswith("tcp:")
+elif args[0] == "push":
+    assert Path(args[1]).read_bytes().startswith(b"PK")
+elif args[:2] == ["shell", "-T"] and args[-1] == "--debug-root":
+    print("EXPLICIT PROBE MOCK")
+else:
+    raise RuntimeError("unexpected adb invocation " + repr(args))

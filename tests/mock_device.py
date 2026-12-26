@@ -1,0 +1,201 @@
+"""Protocol peer and fake ADB server. Only loopback sockets, no adb binary."""
+import hashlib
+import os
+from pathlib import Path
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from droidlink import DroidLink
+
+EXE = sys.argv[1]
+HEADER = struct.Struct(">4sBBHIIQI")
+PAYLOAD = bytes(range(256)) * 2100
+ERRORS = []
+
+
+def read(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        b = sock.recv(n - len(data))
+        if not b:
+            raise EOFError
+        data.extend(b)
+    return bytes(data)
+
+
+def frame(sock):
+    magic, version, kind, flags, display, seq, us, n = HEADER.unpack(read(sock, 28))
+    assert (magic, version, flags) == (b"DLNK", 1, 0)
+    return kind, display, seq, us, read(sock, n)
+
+
+def send(sock, kind, data=b"", display=0, seq=0):
+    sock.sendall(HEADER.pack(b"DLNK", 1, kind, 0, display, seq, 0, len(data)) + data)
+
+
+def respond(sock):
+    global restarted
+    assert frame(sock) == (1, 0, 0, 0, b"")
+    send(sock, 2)
+    try:
+        kind, display, seq, us, data = frame(sock)
+    except EOFError:
+        return  # Existing local destination was rejected.
+    assert seq == 0
+    if kind == 8:
+        assert (display, us, data[0]) == (17, 0, 0)
+        moves = 0
+        while data[0] != 1:
+            next_frame = frame(sock)
+            assert next_frame[:3] == (8, 17, seq + 1)
+            assert next_frame[3] >= us
+            kind, display, seq, us, data = next_frame
+            moves += data[0] == 2
+        assert moves >= 2
+        send(sock, 3, display=17)
+    elif kind in (9, 13):
+        body = bytearray()
+        while True:
+            opcode, d, s, _, chunk = frame(sock)
+            assert d == 0 and s == seq
+            if opcode == 12:
+                assert hashlib.sha256(body).digest() == chunk
+                break
+            assert opcode == 11
+            body.extend(chunk)
+            seq += 1
+        assert body == (PAYLOAD if kind == 9 else "你好\nAndroid".encode())
+        send(sock, 3)
+    elif kind in (10, 14):
+        payload = "你好\nAndroid".encode() if kind == 14 else PAYLOAD
+        for start in range(0, len(payload), 65536):
+            send(sock, 11, payload[start:start+65536], seq=seq)
+            seq += 1
+        digest = bytes(32) if data == b"/bad" else hashlib.sha256(payload).digest()
+        send(sock, 12, digest, seq=seq)
+    elif kind == 5:
+        assert display == 17 and struct.unpack(">6I", data) == (720, 1280, 60, 8000000, 1, 1)
+        if not restarted:
+            restarted = True
+            return
+        send(sock, 6, b"simulated", display=17)
+        send(sock, 7, display=17, seq=1)
+    else:
+        raise AssertionError(kind)
+
+
+class Smart(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            io = self.request
+            io.settimeout(10)
+            for i in range(2):
+                cmd = read(io, int(read(io, 4), 16))
+                if i == 0:
+                    assert cmd == b"host:transport:TEST"
+                io.sendall(b"OKAY")
+            if cmd.startswith(b"exec:head -c "):
+                n = int(cmd.split()[-1])
+                while n:
+                    chunk = read(io, min(n, 16384))
+                    io.sendall(chunk)
+                    n -= len(chunk)
+            elif cmd == b"sync:":
+                assert read(io, 4) == b"SEND"
+                name = read(io, int.from_bytes(read(io, 4), "little"))
+                assert name.startswith(b"/data/local/tmp/dl-") and name.endswith(b".jar,33024")
+                buf = bytearray()
+                while True:
+                    marker = read(io, 4)
+                    n = int.from_bytes(read(io, 4), "little")
+                    if marker == b"DONE":
+                        break
+                    assert marker == b"DATA" and 0 < n <= 65536
+                    buf.extend(read(io, n))
+                assert buf == (ROOT / "target/android/droidlink-agent.jar").read_bytes()
+                io.sendall(b"OKAY" + bytes(4))
+            else:
+                assert cmd.startswith(b"exec:CLASSPATH=/data/local/tmp/dl-")
+                assert b"app_process / link.Agent dl-" in cmd
+                token = read(io, 32)
+                with socket.socket() as forward:
+                    forward.bind(("127.0.0.1", 0))
+                    forward.listen()
+                    forward.settimeout(8)
+                    (root / "port").write_text(str(forward.getsockname()[1]))
+                    io.sendall(b"READY\n")
+                    conn, _ = forward.accept()
+                    with conn:
+                        conn.settimeout(8)
+                        assert read(conn, 32) == token
+                        respond(conn)
+        except Exception:
+            ERRORS.append(traceback.format_exc())
+
+
+def cli(*cmd):
+    return subprocess.run([EXE, "--serial", "TEST", "--display", "17", *cmd],
+                          check=True, capture_output=True, text=True, timeout=20).stdout
+
+
+def exercise():
+    with DroidLink(EXE, serial="TEST", display=17) as client:
+        assert "displayId 17" in client.displays()
+        assert "root=off" in client.doctor()
+        assert "PASS" in client.call("adb-bench", 1)
+        try:
+            client.call("doctor", "--debug-root")
+            raise AssertionError("privileged IPC allowed")
+        except RuntimeError as err:
+            assert "unavailable" in str(err)
+        before = (root / "commands").read_text()
+        assert all(x not in before for x in ("chmod", "forward", "rm ", "push", "debug-root"))
+        assert "ACK" in client.pinch(500, 600, 80, 100)
+        assert "ACK" in client.multi_touch([(0, 2, 4, 6), (8, 9, 10, 11), (21, 24, 28, 31)])
+        assert "ACK" in client.clip_set("你好\nAndroid")
+        assert client.clip_get() == "你好\nAndroid"
+        local = root / "two words"
+        assert "pull" in client.pull("/file", local)
+        assert local.read_bytes() == PAYLOAD
+        assert "push" in client.push(local, "/other file")
+        for remote, dst in (("/file", local), ("/bad", root / "missing")):
+            try:
+                client.pull(remote, dst)
+                raise AssertionError("bad pull accepted")
+            except RuntimeError as err:
+                assert "exists" in str(err) or "mismatch" in str(err)
+        assert not (root / "missing").exists()
+        assert not list(root.glob("*.part"))
+        assert local.read_bytes() == PAYLOAD
+    assert "frames=1" in cli("stream-bench", "--seconds", "1", "--codec", "hevc")
+    assert restarted
+    assert "ACK" in cli("--jar", "target/android/droidlink-agent.jar", "touch", "0", "1")
+    log = (root / "commands").read_text()
+    assert log.count("forward tcp:0") == log.count("forward --remove") == 11
+    assert log.count("chmod 400") == log.count("rm -f") == 11
+    assert "debug-root" not in log
+    assert "EXPLICIT PROBE MOCK" in cli("doctor", "--debug-root")
+
+
+restarted = False
+with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+    root = Path(directory)
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Smart) as server:
+        os.environ.update(MOCK_ROOT=directory, ADB=str(ROOT / "tests/mock_adb.py"),
+                          ADB_SERVER_SOCKET=f"tcp:127.0.0.1:{server.server_address[1]}")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            exercise()
+        finally:
+            server.shutdown()
+            if ERRORS:
+                raise AssertionError(ERRORS)
+print("Mock ADB sync + raw echo + IPC + gestures + file integrity + reconnect + cleanup PASS")
