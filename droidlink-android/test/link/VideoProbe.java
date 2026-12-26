@@ -49,7 +49,7 @@ public final class VideoProbe {
     // NALs distinguish parameter generations, IDRs and dependent pictures.
     private static void replay(OutputStream stream,boolean hevc) throws Exception {
         Clock clock=new Clock();
-        VideoOutput video=new VideoOutput(new Wire(null,stream),17,1,clock);
+        VideoOutput video=new VideoOutput(new Wire(null,stream),17,1,clock,hevc);
         byte[] vps=bytes(0,0,0,3,0x40,1,0x10);
         byte[] sps=hevc?bytes(0,0,0,3,0x42,1,0x11):bytes(0,0,0,1,0x67,0x11);
         byte[] pps=hevc?bytes(0,0,0,3,0x44,1,0x12):bytes(0,0,0,1,0x68,0x12);
@@ -116,7 +116,7 @@ public final class VideoProbe {
 
     private static void formatAndBounds() throws Exception {
         ByteArrayOutputStream stream=new ByteArrayOutputStream();
-        VideoOutput video=new VideoOutput(new Wire(null,stream),17,0,new Clock());
+        VideoOutput video=new VideoOutput(new Wire(null,stream),17,0,new Clock(),false);
         byte[] sps=bytes(0,0,1,0x67,1),pps=bytes(0,0,0,1,0x68,2),idr=bytes(0,0,1,0x65,3);
         ByteBuffer s=window(sps),p=window(pps);
         video.format(300,s,p,null);
@@ -165,15 +165,47 @@ public final class VideoProbe {
         r.done();
     }
 
+    // 00 00 01 67 can mean a three-byte start plus an AVC SPS or
+    // a four-byte length of 359. Exercise the tie and both neighbours.
+    private static void formatTies(boolean hevc) throws Exception {
+        int header=hevc?0x42:0x67,collision=4+256+header;
+        byte[] pps=hevc?bytes(0,0,0,1,0x44,1,9):bytes(0,0,0,1,0x68,9);
+        for(int profile:hevc?new int[]{1}:new int[]{0x64,0x42}){
+            for(int n=collision-1;n<=collision+1;n++){
+                byte[] entry=new byte[n];
+                Arrays.fill(entry,(byte)profile);
+                ByteBuffer.wrap(entry).putInt(256+header);
+                checkMixed(hevc,entry,pps,entry);
+            }
+        }
+        // A genuine length followed by the parameter header is still
+        // converted for a mixed event. Do not insert a spurious header.
+        byte[] prefixed=new byte[collision];
+        Arrays.fill(prefixed,(byte)(hevc?1:0x64));
+        ByteBuffer.wrap(prefixed).putInt(collision-4).put((byte)header);
+        checkMixed(hevc,prefixed,pps,join(bytes(0,0,0,1),Arrays.copyOfRange(prefixed,4,collision)));
+    }
+
+    private static void checkMixed(boolean hevc,byte[] sps,byte[] pps,byte[] expected) throws Exception {
+        ByteArrayOutputStream stream=new ByteArrayOutputStream();
+        VideoOutput video=new VideoOutput(new Wire(null,stream),17,0,new Clock(),hevc);
+        ByteBuffer part=window(sps);
+        video.format(900,part,window(pps));
+        intact(part,sps);
+        Reader r=new Reader(stream);
+        r.pair(2,0,900,join(expected,pps));
+        r.done();
+    }
+
     private static void timers() throws Exception {
         ByteArrayOutputStream stream=new ByteArrayOutputStream();
         Wire wire=new Wire(null,stream);
         Clock clock=new Clock();
         for(int seconds:new int[]{Integer.MIN_VALUE,-1,601,Integer.MAX_VALUE})
-            rejects(()->new VideoOutput(wire,17,seconds,clock));
+            rejects(()->new VideoOutput(wire,17,seconds,clock,false));
         for(int seconds:new int[]{1,5,600}){
             clock.now=5_000_000_000L;
-            VideoOutput video=new VideoOutput(wire,17,seconds,clock);
+            VideoOutput video=new VideoOutput(wire,17,seconds,clock,false);
             check(video.running(),"stream ended at start");
             clock.now+=seconds*1000L-1;
             check(video.running(),"stream ended early");
@@ -181,7 +213,7 @@ public final class VideoProbe {
             check(!video.running(),"stream missed deadline");
         }
         clock.now=0;
-        VideoOutput video=new VideoOutput(wire,17,0,clock);
+        VideoOutput video=new VideoOutput(wire,17,0,clock,false);
         clock.now=999;
         video.heartbeat();
         check(stream.size()==0,"early heartbeat");
@@ -209,9 +241,9 @@ public final class VideoProbe {
         Wire closed=new Wire(null,new OutputStream(){
             public void write(int b) throws IOException {throw new IOException("peer closed");}
         });
-        VideoOutput idle=new VideoOutput(closed,17,0,clock);
+        VideoOutput idle=new VideoOutput(closed,17,0,clock,false);
         rejects(idle::heartbeat);
-        rejects(()->buffer(new VideoOutput(closed,17,0,clock),idr,1,0));
+        rejects(()->buffer(new VideoOutput(closed,17,0,clock,false),idr,1,0));
     }
 
     public static void main(String[] args) throws Exception {
@@ -223,6 +255,9 @@ public final class VideoProbe {
         verifyReplay(false);
         verifyReplay(true);
         formatAndBounds();
+        formatTies(false);
+        formatTies(true);
+        System.out.println("JVM AVC/HEVC SPS framing ties and genuine lengths PASS");
         System.out.println("JVM AVC/HEVC format CSD + buffer fallback + wire ordering + bounds PASS");
         timers();
         System.out.println("JVM timed/continuous stream + heartbeat + disconnect propagation PASS");

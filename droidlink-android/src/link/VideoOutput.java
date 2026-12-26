@@ -12,6 +12,7 @@ final class VideoOutput {
     private static final int CONFIG=2;
     private final Wire wire;
     private final int display;
+    private final boolean hevc;
     private final LongSupplier clock;
     private final long start,duration;
     private long lastMessage;
@@ -19,10 +20,11 @@ final class VideoOutput {
     private final ByteBuffer stamp=ByteBuffer.allocate(8);
     private byte[] bytes=new byte[65536];
 
-    VideoOutput(Wire wire,int display,int seconds,LongSupplier elapsedMillis) throws IOException {
+    VideoOutput(Wire wire,int display,int seconds,LongSupplier elapsedMillis,boolean hevc) throws IOException {
         check(seconds>=0 && seconds<=600,"invalid stream duration");
         this.wire=wire;
         this.display=display;
+        this.hevc=hevc;
         clock=elapsedMillis;
         start=clock.getAsLong();
         duration=1000L*seconds;
@@ -45,14 +47,24 @@ final class VideoOutput {
         wire.empty(END,display,seq);
     }
 
+    private boolean parameter(byte header){
+        if(header<0)return false;
+        int type=hevc?header>>1:header&31;
+        return hevc?type>=32 && type<=34:type==7 || type==8;
+    }
+
     // A four-byte NAL length can also start with 00 00 01. Only choose
     // lengths when they account for the whole CSD entry.
-    private static boolean lengths(ByteBuffer data){
+    private boolean lengths(ByteBuffer data){
         int p=data.position(),end=data.limit();
         while(p<end){
             if(end-p<4)return false;
             int n=data.getInt(p);
             if(n<2 || n>end-p-4)return false;
+            // Even an exact length may consume the SPS header. Prefer
+            // the start code if only it leads to a parameter set.
+            if(p==data.position() && (n>>>8)==1 && parameter(data.get(p+3))
+                    && !parameter(data.get(p+4)))return false;
             p+=4+n;
         }
         return true;

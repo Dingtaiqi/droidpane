@@ -33,6 +33,14 @@ fn valid_header(nal: &[u8], codec: u32) -> bool {
             nal[1] & 7 != 0
         }
 }
+fn parameter(header: u8, codec: u32) -> bool {
+    header & 0x80 == 0
+        && if codec == 0 {
+            matches!(header & 31, 7 | 8)
+        } else {
+            matches!(header >> 1, 32..=34)
+        }
+}
 fn split<'a>(data: &'a [u8], codec: u32, annex: &mut Option<bool>) -> Result<Vec<&'a [u8]>> {
     let mut units = vec![];
     let mut tail = data;
@@ -52,9 +60,14 @@ fn split<'a>(data: &'a [u8], codec: u32, annex: &mut Option<bool>) -> Result<Vec
         // an exact four-byte length. Require valid headers on the length
         // path too, and prefer an already established format on a tie.
         let ambiguous = data.starts_with(&[0, 0, 1]) && valid_header(&data[3..], codec);
+        // With no prior framing, a three-byte start can introduce a
+        // parameter set whose profile byte looks like a slice header.
+        let first_parameter =
+            annex.is_none() && ambiguous && parameter(data[3], codec) && !parameter(data[4], codec);
         if tail.is_empty()
             && !units.is_empty()
             && units.iter().all(|unit| valid_header(unit, codec))
+            && !first_parameter
             && !(ambiguous && *annex == Some(true))
         {
             *annex = Some(false);
@@ -362,6 +375,29 @@ mod tests {
         assert!(g.push(h(9), I)?);
         Ok(())
     }
+    #[test]
+    fn first_parameter_set_can_look_like_an_exact_length() -> Result<()> {
+        for (codec, header, profile) in [(0, 0x67, 0x64), (0, 0x67, 0x42), (1, 0x40, 1)] {
+            let mut g = Gop::new(codec)?;
+            let mut entry = vec![0, 0, 1, header];
+            entry.resize(4 + 256 + header as usize, profile);
+            assert!(!g.push(h(0), &entry)?);
+            assert!(g.configuration_changed() && !g.has_picture());
+            assert_eq!(g.sets[0], [START.as_slice(), &entry[3..]].concat());
+            if codec == 0 {
+                assert!(!g.push(h(1), &C[5..])?);
+                assert!(g.push(h(2), I)?);
+                assert!(g.bytes().starts_with(&g.sets[0]));
+            }
+            g.reset();
+            // This time the NAL header really follows a four-byte length.
+            entry[4] = header;
+            assert!(!g.push(h(0), &entry)?);
+            assert_eq!(g.sets[0], [START.as_slice(), &entry[4..]].concat());
+        }
+        Ok(())
+    }
+
     #[test]
     fn framing_ties_follow_the_current_generation() -> Result<()> {
         let mut g = Gop::new(0)?;

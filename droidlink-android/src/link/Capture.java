@@ -17,7 +17,7 @@ final class Capture {
             bps<=200000000 && (codec==0||codec==1),"invalid stream config");
         Capture c=new Capture();
         c.screens=new Screens(request.display,width,height);
-        c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime);
+        c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime,codec==1);
         c.poll(w);
         while(c.video.running()){
             Screens.Mode mode=c.screens.source();
