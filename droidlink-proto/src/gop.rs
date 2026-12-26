@@ -24,7 +24,16 @@ fn boundary(data: &[u8]) -> Option<(usize, usize)> {
     }
     None
 }
-fn split(data: &[u8]) -> Result<Vec<&[u8]>> {
+fn valid_header(nal: &[u8], codec: u32) -> bool {
+    nal.len() >= 2 + codec as usize
+        && nal[0] & 0x80 == 0
+        && if codec == 0 {
+            nal[0] & 31 != 0
+        } else {
+            nal[1] & 7 != 0
+        }
+}
+fn split<'a>(data: &'a [u8], codec: u32, annex: &mut Option<bool>) -> Result<Vec<&'a [u8]>> {
     let mut units = vec![];
     let mut tail = data;
     // Lengths in 256..511 start with 00 00 01 too. Select the length
@@ -39,7 +48,16 @@ fn split(data: &[u8]) -> Result<Vec<&[u8]>> {
             units.push(&tail[4..4 + n]);
             tail = &tail[4 + n..];
         }
-        if tail.is_empty() && !units.is_empty() {
+        // A valid 3-byte Annex-B prefix and its NAL header can resemble
+        // an exact four-byte length. Require valid headers on the length
+        // path too, and prefer an already established format on a tie.
+        let ambiguous = data.starts_with(&[0, 0, 1]) && valid_header(&data[3..], codec);
+        if tail.is_empty()
+            && !units.is_empty()
+            && units.iter().all(|unit| valid_header(unit, codec))
+            && !(ambiguous && *annex == Some(true))
+        {
+            *annex = Some(false);
             return Ok(units);
         }
         units.clear();
@@ -57,6 +75,7 @@ fn split(data: &[u8]) -> Result<Vec<&[u8]>> {
         let Some((_, p)) = next else { break };
         tail = &tail[p..];
     }
+    *annex = Some(true);
     Ok(units)
 }
 
@@ -64,6 +83,9 @@ fn split(data: &[u8]) -> Result<Vec<&[u8]>> {
 pub struct Gop {
     codec: u32,
     display: Option<u32>,
+    annex: Option<bool>,
+    picture: bool,
+    configuration: bool,
     next: Option<u32>,
     sets: [Vec<u8>; 3],
     first: u32,
@@ -79,6 +101,9 @@ impl Gop {
         Ok(Self {
             codec,
             display: None,
+            annex: None,
+            picture: false,
+            configuration: false,
             next: None,
             sets: Default::default(),
             first: 0,
@@ -101,6 +126,14 @@ impl Gop {
     pub fn config_len(&self) -> usize {
         self.prefix
     }
+    /// True only for a VCL picture, independent of advisory buffer flags.
+    pub fn has_picture(&self) -> bool {
+        self.picture
+    }
+    /// A new parameter set invalidates an earlier decoder generation.
+    pub fn configuration_changed(&self) -> bool {
+        self.configuration
+    }
     fn lose_references(&mut self) {
         self.waiting = true;
         self.bytes.clear();
@@ -115,6 +148,9 @@ impl Gop {
         self.sets = Default::default();
         self.next = None;
         self.display = None;
+        self.annex = None;
+        self.picture = false;
+        self.configuration = false;
     }
     pub fn push(&mut self, h: Header, data: &[u8]) -> Result<bool> {
         let result = self.append(h, data);
@@ -149,11 +185,8 @@ impl Gop {
         let mut idr = false;
         let mut delta = false;
         let mut seen = 0u8;
-        for unit in split(data)? {
-            ensure!(
-                unit.len() >= 2 + self.codec as usize && unit[0] & 0x80 == 0,
-                "invalid NAL header"
-            );
+        for unit in split(data, self.codec, &mut self.annex)? {
+            ensure!(valid_header(unit, self.codec), "invalid NAL header");
             let typ = if self.codec == 0 {
                 unit[0] & 31
             } else {
@@ -196,6 +229,8 @@ impl Gop {
             }
         }
         ensure!(!(idr && delta), "mixed IDR and non-IDR AU");
+        self.picture = idr || delta;
+        self.configuration = seen != 0;
         if idr {
             if self.sets[..2 + self.codec as usize]
                 .iter()
@@ -229,8 +264,10 @@ impl Gop {
             self.bytes.extend(START);
             self.bytes.extend(u);
         }
-        self.last = h.seq;
-        Ok(true)
+        if self.picture {
+            self.last = h.seq;
+        }
+        Ok(self.picture)
     }
 }
 
@@ -304,6 +341,25 @@ mod tests {
         assert!(!g.push(h(7), I)?);
         assert!(!g.push(h(8), &C[5..])?);
         assert!(g.push(h(9), I)?);
+        Ok(())
+    }
+    #[test]
+    fn framing_ties_follow_the_current_generation() -> Result<()> {
+        let mut g = Gop::new(0)?;
+        g.push(h(0), C)?;
+        let mut idr = vec![0, 0, 1, 0x65];
+        idr.resize(361, 0x61);
+        // This could also frame a 357-byte delta if the previous packet had
+        // established lengths. Both first bytes are legal NAL headers.
+        assert!(g.push(h(1), &idr)?);
+        assert!(g.has_picture());
+        assert!(!g.push(h(2), &[0, 0, 1, 6, 0xaa])?);
+        assert!(!g.has_picture() && !g.configuration_changed());
+        assert_eq!(g.last_seq(), 1);
+        g.reset();
+        assert!(!g.push(h(0), &[0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 2])?);
+        assert!(g.configuration_changed());
+        assert!(!g.push(h(1), &idr)?);
         Ok(())
     }
     #[test]

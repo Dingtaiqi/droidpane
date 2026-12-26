@@ -1,6 +1,6 @@
 use crate::telemetry::{Clock, Telemetry};
 use anyhow::{Result, ensure};
-use droidlink_proto::{CONFIG, Header, Kind, gop::Gop};
+use droidlink_proto::{Header, Kind, gop::Gop};
 #[cfg(windows)]
 use std::io::{self, Write};
 use std::{collections::BTreeMap, time::Duration};
@@ -167,6 +167,7 @@ pub fn stream(
         elapsed: 0.0,
         metrics: Telemetry::new(clock),
     };
+    let mut invalidation: Option<(Header, Geometry)> = None;
     let mut screens = Displays::default();
     let mut gop = Gop::new(cfg.codec)?;
     let mut data = vec![];
@@ -176,6 +177,13 @@ pub fn stream(
     loop {
         crate::control::active()?;
         let marker = Header::receive(io, &mut data)?;
+        // A slow consumer may hold the shared mutex when a display is
+        // removed. Retry even on PONGs with no new video until it clears.
+        if let Some((event, mode)) = invalidation
+            && sink(event, mode, None)?
+        {
+            invalidation = None;
+        }
         stats.elapsed = start.elapsed().as_secs_f64();
         if reported.elapsed() >= Duration::from_secs(1) {
             eprintln!("{}", stats.summary("live", cfg.display, rtt));
@@ -186,15 +194,12 @@ pub fn stream(
                 screens.update(marker, &data)?;
                 if marker.display == cfg.display {
                     gop.reset();
-                    sink(
-                        marker,
-                        screens
-                            .active
-                            .get(&cfg.display)
-                            .copied()
-                            .unwrap_or_default(),
-                        None,
-                    )?;
+                    let mode = screens
+                        .active
+                        .get(&cfg.display)
+                        .copied()
+                        .unwrap_or_default();
+                    invalidation = (!sink(marker, mode, None)?).then_some((marker, mode));
                 }
                 continue;
             }
@@ -221,17 +226,21 @@ pub fn stream(
         if ready {
             published = sink(h, mode, Some(&gop))?;
             if published {
+                invalidation = None;
                 stats.published += 1;
             } else {
                 stats.dropped += 1;
             }
-        } else if h.flags & CONFIG != 0 {
-            sink(h, mode, None)?;
         } else {
-            stats.waiting += 1;
+            if gop.configuration_changed() {
+                invalidation = (!sink(h, mode, None)?).then_some((h, mode));
+            }
+            if gop.has_picture() {
+                stats.waiting += 1;
+            }
         }
         stats.bytes += data.len() as u64;
-        if h.flags & CONFIG == 0 || ready {
+        if gop.has_picture() {
             stats.frames += 1;
             stats
                 .metrics
@@ -277,5 +286,97 @@ mod tests {
         ] {
             assert!(bad.encode().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use droidlink_proto::CONFIG;
+    fn stream_check(config_flag: u16, skip_reset: bool) -> Result<(Stats, bool, usize)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut io = TcpStream::connect(listener.local_addr()?)?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let mut peer = listener.accept()?.0;
+            let mut buf = vec![];
+            let epoch = Instant::now();
+            let now = || 3_000_000 + epoch.elapsed().as_micros() as u64;
+            for seq in 1..=5 {
+                Header::receive(&mut peer, &mut buf)?.expect(Kind::Ping, 0, seq)?;
+                let mut pong = Header::new(Kind::Pong, 0, seq);
+                pong.pts_us = now();
+                pong.send(&mut peer, &[])?;
+            }
+            Header::receive(&mut peer, &mut buf)?.expect(Kind::Stream, 0, 0)?;
+            let event = |a: [u32; 6]| a.into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+            Header::new(Kind::Display, 0, 0)
+                .send(&mut peer, &event([1, 720, 1280, 0, 720, 1280]))?;
+            let csd: &[u8] = &[0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 9];
+            let idr: &[u8] = &[0, 0, 0, 1, 0x65, 9];
+            for (seq, flags, body) in [(0, config_flag, csd), (1, 1, idr)] {
+                let mut h = Header::new(Kind::Video, 0, seq);
+                h.flags = flags;
+                h.pts_us = now() - 10;
+                let mut stamp = Header::new(Kind::Stamp, 0, seq);
+                stamp.pts_us = now();
+                stamp.send(&mut peer, &stamp.pts_us.to_be_bytes())?;
+                h.send(&mut peer, body)?;
+            }
+            Header::new(Kind::Display, 0, 1).send(&mut peer, &event([2, 0, 0, 0, 0, 0]))?;
+            for _ in 0..4 {
+                Header::new(Kind::Pong, 0, 2).send(&mut peer, &[])?;
+            }
+            Header::new(Kind::End, 0, 2).send(&mut peer, &[])?;
+            Ok(())
+        });
+        let mut valid = false;
+        let mut attempts = 0;
+        let stats = stream(&mut io, Config::default(), 0, |h, _mode, gop| {
+            if h.kind == Kind::Display && h.seq == 1 {
+                attempts += 1;
+                if skip_reset && attempts == 1 {
+                    return Ok(false);
+                }
+            }
+            valid = gop.is_some();
+            Ok(true)
+        })?;
+        worker.join().unwrap()?;
+        println!(
+            "frames={} published={} waiting={} dropped={} old_valid={} invalidation_attempts={}",
+            stats.frames, stats.published, stats.waiting, stats.dropped, valid, attempts
+        );
+        Ok((stats, valid, attempts))
+    }
+    #[test]
+    fn baseline() -> Result<()> {
+        let (s, valid, _) = stream_check(CONFIG, false)?;
+        assert!(!valid && s.frames == 1 && s.waiting == 0);
+        Ok(())
+    }
+    #[test]
+    fn invalidation_retries_on_heartbeat() -> Result<()> {
+        let (_, valid, attempts) = stream_check(CONFIG, true)?;
+        assert_eq!(attempts, 2);
+        assert!(!valid, "old frame still visible");
+        Ok(())
+    }
+    #[test]
+    fn unflagged_config_fps() -> Result<()> {
+        let (s, _, _) = stream_check(0, false)?;
+        assert_eq!(s.frames, 1);
+        Ok(())
+    }
+    #[test]
+    fn annexb_3byte_collision() -> Result<()> {
+        let mut g = Gop::new(0)?;
+        assert!(!g.push(
+            Header::new(Kind::Video, 0, 0),
+            &[0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 9]
+        )?);
+        let mut idr = vec![0, 0, 1, 0x65];
+        idr.resize(361, 0xb8);
+        assert!(g.push(Header::new(Kind::Video, 0, 1), &idr)?);
+        Ok(())
     }
 }
