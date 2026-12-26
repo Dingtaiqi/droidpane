@@ -59,6 +59,7 @@ dependencies = [
  "anyhow",
  "droidlink-proto",
  "getrandom",
+ "libc",
  "sha2",
  "windows-sys",
 ]
