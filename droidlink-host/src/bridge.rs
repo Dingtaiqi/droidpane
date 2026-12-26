@@ -39,7 +39,20 @@ fn request(io: &mut TcpStream, cmd: &str) -> Result<()> {
         let n = usize::from_str_radix(std::str::from_utf8(&id)?, 16)?;
         let mut msg = vec![0; n];
         io.read_exact(&mut msg)?;
-        bail!("ADB: {}", String::from_utf8_lossy(&msg));
+        let message = String::from_utf8_lossy(&msg);
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("device offline")
+            || lower.contains("no devices/emulators found")
+            || (lower.contains("device") && lower.contains("not found"))
+            || lower.contains("transport closed")
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("ADB: {message}"),
+            )
+            .into());
+        }
+        bail!("ADB: {message}");
     }
     ensure!(&id == b"OKAY", "invalid ADB response");
     Ok(())
@@ -47,9 +60,18 @@ fn request(io: &mut TcpStream, cmd: &str) -> Result<()> {
 impl Adb {
     pub fn pinned(&self) -> Result<Adb> {
         let serial = self.text(&["get-serialno"])?;
+        if serial.is_empty() || serial == "unknown" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "unable to identify selected device",
+            )
+            .into());
+        }
         ensure!(
-            !serial.is_empty() && serial != "unknown",
-            "unable to identify selected device"
+            self.serial
+                .as_ref()
+                .is_none_or(|expected| expected == &serial),
+            "ADB returned a different device"
         );
         Ok(Adb {
             serial: Some(serial),

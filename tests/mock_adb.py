@@ -19,6 +19,9 @@ args = args[2:]
 with (root / "commands").open("a") as log:
     print(*args, file=log)
 if args == ["get-serialno"]:
+    if (root / "serial_offline").exists():
+        (root / "serial_offline").unlink()
+        sys.exit(1)
     print("TEST")
 elif args == ["get-state"]:
     if os.environ.get("MOCK_GONE"):

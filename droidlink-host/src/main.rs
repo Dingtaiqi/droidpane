@@ -150,6 +150,9 @@ impl Options {
         }
         let selected = self.adb.pinned()?;
         let retries = if *op == "pull" && resume { 3 } else { 0 };
+        // Retrying the same command must not reset the cancellation budget.
+        // A prefix retained by an earlier command is deliberately excluded.
+        let mut origin = None;
         for attempt in 0..=retries {
             let mut last = std::time::Instant::now();
             let mut progress = |p: Progress| -> Result<()> {
@@ -166,8 +169,11 @@ impl Options {
                     last = std::time::Instant::now();
                 }
                 observer(p)?;
-                if p.phase == Phase::Transfer && cancel.is_some_and(|n| p.done - p.resumed >= n) {
-                    bail!("cancelled at {} bytes", p.done);
+                if p.phase == Phase::Transfer {
+                    let base = *origin.get_or_insert(p.resumed);
+                    if cancel.is_some_and(|n| p.done.saturating_sub(base) >= n) {
+                        bail!("cancelled at {} bytes", p.done);
+                    }
                 }
                 Ok(())
             };

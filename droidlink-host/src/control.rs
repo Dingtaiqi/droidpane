@@ -26,9 +26,10 @@ impl Watcher {
         let worker = thread::spawn(move || {
             use std::io::{ErrorKind, Read};
             let mut b = [0; 1024];
+            let mut ended = None;
             loop {
                 if !matches!(
-                    rx.recv_timeout(Duration::from_millis(100)),
+                    rx.recv_timeout(Duration::from_millis(50)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     return;
@@ -37,26 +38,29 @@ impl Watcher {
                     let _ = stream.shutdown(Shutdown::Both);
                     return;
                 }
+                if let Some(deadline) = ended {
+                    // The launch channel and the forwarded socket are
+                    // independent. Allow an already sent final digest/ACK
+                    // to drain, then interrupt a stranded forward. Healthy
+                    // transfers, including long prefix checks, have no deadline.
+                    if std::time::Instant::now() >= deadline {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    continue;
+                }
                 match launch.read(&mut b) {
-                    Ok(0) => break, // The normal exit can precede a final ACK in transit.
+                    Ok(0) => {
+                        ended = Some(std::time::Instant::now() + Duration::from_millis(750));
+                    }
                     Err(e)
                         if e.kind() != ErrorKind::WouldBlock
                             && e.kind() != ErrorKind::Interrupted =>
                     {
                         let _ = stream.shutdown(Shutdown::Both);
-                        break;
+                        return;
                     }
                     _ => (),
-                }
-            }
-            // Keep handling Ctrl+C even if ADB closes the launch channel first.
-            while matches!(
-                rx.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                if cancelled() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    break;
                 }
             }
         });

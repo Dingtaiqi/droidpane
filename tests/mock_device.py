@@ -43,7 +43,7 @@ def send(sock, kind, data=b"", display=0, seq=0, us=0, flags=0):
     sock.sendall(HEADER.pack(b"DLNK", 1, kind, flags, display, seq, us, len(data)) + data)
 
 
-def respond(sock):
+def respond(sock, launch):
     global restarted
     assert frame(sock) == (1, 0, 0, 0, b"")
     send(sock, 2)
@@ -99,8 +99,21 @@ def respond(sock):
                 for start in range(offset,len(PAYLOAD),65536):
                     send(sock,11,PAYLOAD[start:start+65536],seq=seq)
                     seq+=1
-                    if path==b"/disconnect" and offset==0:
+                    if start == 0 and path in (b"/disconnect", b"/offline", b"/serial", b"/orphan"):
+                        if path == b"/offline":
+                            (root / "transport_offline").write_text("2")
+                        elif path == b"/serial":
+                            (root / "serial_offline").touch()
+                        elif path == b"/orphan":
+                            # ADB startup died but its independent forward
+                            # remains open forever unless the host closes it.
+                            launch.shutdown(socket.SHUT_WR)
+                            sock.settimeout(3)
+                            assert sock.recv(1) == b""
                         return
+                if path == b"/late-final":
+                    launch.shutdown(socket.SHUT_WR)
+                    time.sleep(0.18)
                 digest=bytes(32) if path==b"/bad" else hashlib.sha256(PAYLOAD).digest()
                 send(sock,12,digest,seq=seq)
         except (EOFError,ConnectionResetError,BrokenPipeError):
@@ -164,6 +177,15 @@ class Smart(socketserver.BaseRequestHandler):
                 cmd = read(io, int(read(io, 4), 16))
                 if i == 0:
                     assert cmd == b"host:transport:TEST"
+                    marker = root / "transport_offline"
+                    if marker.exists():
+                        remains = int(marker.read_text()) - 1
+                        if remains:
+                            marker.write_text(str(remains))
+                        else:
+                            marker.unlink()
+                        io.sendall(b"FAIL000edevice offline")
+                        return
                 io.sendall(b"OKAY")
             if cmd.startswith(b"exec:head -c "):
                 n = int(cmd.split()[-1])
@@ -199,7 +221,7 @@ class Smart(socketserver.BaseRequestHandler):
                     with conn:
                         conn.settimeout(8)
                         assert read(conn, 32) == token
-                        respond(conn)
+                        respond(conn, io)
         except Exception:
             ERRORS.append(traceback.format_exc())
 
@@ -312,6 +334,28 @@ def exercise():
     log = (root / "commands").read_text()
     assert log.count("chmod 400") == log.count("rm -f") == 23
     print("Mock pinned device + disconnect + rejected root probe reports + cleanup PASS")
+
+    for path, retries in (("offline", 3), ("serial", 2), ("orphan", 1), ("late-final", 0)):
+        target = root / path
+        result = subprocess.run(
+            [EXE, "--serial", "TEST", "pull", "/" + path, str(target), "--resume"],
+            capture_output=True, timeout=12, text=True, check=True,
+        )
+        assert target.read_bytes() == PAYLOAD and f"reconnects={retries}" in result.stdout
+        for delay in (200, 400, 800)[:retries]:
+            assert f"delay_ms={delay}" in result.stderr
+    limit = root / "limit"
+    cancelled = subprocess.run(
+        [EXE, "--serial", "TEST", "pull", "/disconnect", str(limit),
+         "--resume", "--cancel-after", "120000"],
+        capture_output=True, timeout=8, text=True,
+    )
+    assert cancelled.returncode == 1 and "cancelled at 131072 bytes" in cancelled.stderr
+    assert not limit.exists() and (root / ".limit.droidlink.part").read_bytes() == PAYLOAD[:131072]
+    extra = (root / "commands").read_text()[len(log):]
+    assert extra.count("forward tcp:0") == extra.count("forward --remove") == 9
+    assert extra.count("chmod 400") == 9 and extra.count("rm -f") == 11
+    print("Mock ADB offline 200/400/800 ms + launch EOF + late digest + cumulative cancellation PASS")
 
 
 restarted = False

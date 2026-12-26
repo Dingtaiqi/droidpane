@@ -45,10 +45,19 @@ impl Adb {
             if start.elapsed() > Duration::from_secs(timeout) {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("adb timed out");
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "adb timed out").into(),
+                );
             }
             thread::sleep(Duration::from_millis(2));
         };
+        if !status.success() && matches!(args.first(), Some(&"get-serialno" | &"get-state")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("adb {} failed ({status})", args[0]),
+            )
+            .into());
+        }
         ensure!(status.success(), "adb {} failed ({status})", args[0]);
         tx.join()
             .map_err(|_| anyhow::anyhow!("adb input thread"))??;
