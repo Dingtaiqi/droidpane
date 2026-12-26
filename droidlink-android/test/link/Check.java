@@ -4,6 +4,17 @@ import java.util.*;
 import static link.Wire.*;
 
 public final class Check {
+    // Exercise the exact probe script under a local shell with fake commands.
+    // No su or ADB process is started by these checks.
+    private static void probe(String uid,String display,String input,int exit) throws Exception {
+        String fake="id() { echo "+uid+"; }; dumpsys() { if [ \"$1\" = display ]; then "
+            + display + "; else " + input + "; fi; }; ";
+        Process p=new ProcessBuilder("/bin/bash","-c",fake+DebugRoot.COMMAND).start();
+        String out=new String(p.getInputStream().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+        check(p.waitFor()==exit,"unexpected probe exit");
+        if(exit==0) check(out.equals("uid=0\n[display]\nmDisplayId=0\n[input]\nDispatchEnabled=1\n"),"probe output");
+        else check(out.isEmpty(),"unexpected successful probe report");
+    }
     public static void main(String[] args) throws Exception {
         if(args.length>0){
             Wire w=new Wire(System.in,System.out);
@@ -20,6 +31,14 @@ public final class Check {
             w.transmit(new ByteArrayInputStream(result.toByteArray()),2*CHUNK);
             return;
         }
+        String display="echo mDisplayId=0",input="echo DispatchEnabled=1";
+        probe("2000",display,input,71);
+        probe("0","echo unrelated",input,74);
+        probe("0",display,"echo unrelated",76);
+        probe("0",display+"; return 1",input,73);
+        probe("0",display,input+"; return 1",75);
+        probe("0",display,input,0);
+        System.out.println("JVM mock probe UID + empty/failed sections + success PASS");
         ByteArrayOutputStream out=new ByteArrayOutputStream();
         Wire w=new Wire(null,out);
         w.send(VIDEO,3,7,42,60,new byte[]{33},1);

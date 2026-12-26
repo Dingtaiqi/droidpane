@@ -182,7 +182,24 @@ def exercise():
     assert log.count("forward tcp:0") == log.count("forward --remove") == 11
     assert log.count("chmod 400") == log.count("rm -f") == 11
     assert "debug-root" not in log
-    assert "EXPLICIT PROBE MOCK" in cli("doctor", "--debug-root")
+    result = subprocess.run([EXE, "doctor", "--debug-root"], check=True,
+                            capture_output=True, text=True, timeout=20).stdout
+    assert result.startswith("[base]") and "[debug-root]\nuid=0" in result
+    assert (root / "selected").exists()
+    (root / "selected").unlink()
+    before = (root / "commands").read_text()
+    gone = subprocess.run([EXE, "doctor", "--debug-root"], env=dict(os.environ, MOCK_GONE="1"),
+                          capture_output=True, text=True, timeout=20)
+    assert gone.returncode != 0
+    assert (root / "commands").read_text() == before + "get-state\n"
+    for invalid in ("", "uid=2000\n[display]\nx\n[input]\ny", "uid=0\n[display]\nx\n[input]\n"):
+        result = subprocess.run([EXE, "--serial", "TEST", "doctor", "--debug-root"],
+                                env=dict(os.environ, MOCK_REPORT=invalid),
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0 and "did not confirm" in result.stderr
+    log = (root / "commands").read_text()
+    assert log.count("chmod 400") == log.count("rm -f") == 15
+    print("Mock pinned device + disconnect + rejected root probe reports + cleanup PASS")
 
 
 restarted = False

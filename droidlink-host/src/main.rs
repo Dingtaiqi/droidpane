@@ -116,12 +116,8 @@ impl Options {
             ["frame-info", name] => mapping::inspect(name),
             ["ipc"] => ipc::run(self),
             ["displays"] => self.adb.displays(),
-            ["doctor"] => self.adb.doctor(),
-            ["doctor", "--debug-root"] => {
-                let base = self.adb.doctor()?;
-                let debug = session::debug_root(&self.adb, self.jar.as_deref())?;
-                Ok(format!("{base}\nexplicit root probe:\n{debug}"))
-            }
+            ["doctor"] => self.adb.pinned()?.doctor(),
+            ["doctor", "--debug-root"] => session::debug_root(&self.adb, self.jar.as_deref()),
             ["adb-bench"] => self.adb.bench(8),
             ["adb-bench", mib] => self.adb.bench(mib.parse()?),
             ["touch", x, y] => {

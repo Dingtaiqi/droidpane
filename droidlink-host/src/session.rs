@@ -37,10 +37,9 @@ impl Drop for Deployment {
     }
 }
 impl Deployment {
-    fn create(adb: &Adb, external_jar: Option<&str>) -> Result<Self> {
+    fn create(adb: Adb, external_jar: Option<&str>) -> Result<Self> {
         let socket = unique()?;
-        // Pin the selected device across launch, forwarding and cleanup.
-        let adb = adb.pinned()?;
+        ensure!(adb.serial.is_some(), "deployment requires a pinned device");
         let d = Self {
             adb,
             jar: format!("/data/local/tmp/{socket}.jar"),
@@ -119,12 +118,16 @@ pub struct Session {
 }
 impl Session {
     pub fn open(adb: &Adb, jar: Option<&str>) -> Result<Session> {
-        Deployment::create(adb, jar)?.launch()
+        Deployment::create(adb.pinned()?, jar)?.launch()
     }
 }
 /// Explicit one-shot probe. No ordinary session can request this over the wire.
 pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
-    let d = Deployment::create(adb, jar)?;
+    // Resolve once before even the first baseline query. If the selected
+    // device disappears, all subsequent steps fail on that same serial.
+    let selected = adb.pinned()?;
+    let base = selected.doctor()?;
+    let d = Deployment::create(selected, jar)?;
     let class = format!("CLASSPATH={}", d.jar);
     let out = d.adb.run(
         &[
@@ -139,5 +142,16 @@ pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
         vec![],
         30,
     )?;
-    Ok(String::from_utf8(out)?)
+    let report = String::from_utf8(out)?.replace("\r\n", "\n");
+    let sections = report
+        .strip_prefix("uid=0\n[display]\n")
+        .and_then(|s| s.split_once("\n[input]\n"));
+    ensure!(
+        sections.is_some_and(|(d, i)| !d.trim().is_empty() && !i.trim().is_empty()),
+        "root probe did not confirm UID 0 with both display and input diagnostics"
+    );
+    Ok(format!(
+        "[base]\n{base}\n[debug-root]\n{}",
+        report.trim_end()
+    ))
 }
