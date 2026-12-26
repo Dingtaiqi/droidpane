@@ -11,7 +11,10 @@ mod session;
 mod telemetry;
 mod video;
 use anyhow::{Context, Result, bail, ensure};
-use droidlink_proto::touch;
+use droidlink_proto::{
+    file::{Phase, Progress},
+    touch,
+};
 use session::Session;
 
 const USAGE: &str = "droidlink [--serial SERIAL] [--display ID] [--jar FILE] COMMAND
@@ -20,13 +23,14 @@ Offline
   self-test [--stress] [frames]                 TCP + touch + transfer (+ Windows mapping)
   frame-info NAME                    Windows read-only frame inspector
 Read-only ADB (never deploys)
-  displays | doctor | adb-bench [MiB]
+  displays | doctor [--stress] | adb-bench [MiB]
 Agent (temporary shell JAR, no root)
   touch X Y
   swipe X Y END_X END_Y MS
   pinch CENTER_X CENTER_Y R0 R1 MS
   multi_touch MS X Y END_X END_Y [X Y END_X END_Y ...]
   push LOCAL REMOTE | pull REMOTE LOCAL    new files only
+     [--resume] [--progress] [--cancel-after BYTES]   Ctrl+C cancels
   clip-set TEXT | clip-get
   stream-bench [--seconds N] [--width PX] [--height PX]
                [--fps N] [--bitrate BPS] [--codec h264|hevc] [--retries N]
@@ -116,6 +120,83 @@ impl Options {
         }
         unreachable!()
     }
+    fn transfer(
+        &self,
+        args: &[&str],
+        mut observer: impl FnMut(Progress) -> Result<()>,
+    ) -> Result<String> {
+        let [op, src, dst, options @ ..] = args else {
+            bail!("expected push/pull SOURCE DESTINATION [options]");
+        };
+        ensure!(matches!(*op, "push" | "pull"), "not a file transfer");
+        let (mut resume, mut show, mut cancel) = (false, false, None);
+        let mut options = options;
+        while !options.is_empty() {
+            match options {
+                ["--resume", rest @ ..] => {
+                    resume = true;
+                    options = rest;
+                }
+                ["--progress", rest @ ..] => {
+                    show = true;
+                    options = rest;
+                }
+                ["--cancel-after", n, rest @ ..] => {
+                    cancel = Some(n.parse::<u64>()?);
+                    options = rest;
+                }
+                _ => bail!("unsupported transfer option"),
+            }
+        }
+        let selected = self.adb.pinned()?;
+        let retries = if *op == "pull" && resume { 3 } else { 0 };
+        for attempt in 0..=retries {
+            let mut last = std::time::Instant::now();
+            let mut progress = |p: Progress| -> Result<()> {
+                control::active()?;
+                if show
+                    && (last.elapsed().as_millis() >= 250
+                        || p.done == p.total
+                        || p.done == p.resumed)
+                {
+                    eprintln!(
+                        "progress phase={:?} bytes={} total={} resumed={}",
+                        p.phase, p.done, p.total, p.resumed
+                    );
+                    last = std::time::Instant::now();
+                }
+                observer(p)?;
+                if p.phase == Phase::Transfer && cancel.is_some_and(|n| p.done - p.resumed >= n) {
+                    bail!("cancelled at {} bytes", p.done);
+                }
+                Ok(())
+            };
+            let result = Session::open(&selected, self.jar.as_deref()).and_then(|mut s| {
+                // A slow file, or a long prefix verification, has no total
+                // deadline. The session watcher can still interrupt the socket.
+                s.io.set_read_timeout(None)?;
+                s.io.set_write_timeout(None)?;
+                if *op == "push" {
+                    data::push(&mut s.io, src, dst, resume, &mut progress)
+                } else {
+                    data::pull(&mut s.io, src, dst, resume, &mut progress)
+                }
+            });
+            match result {
+                Err(e) if attempt < retries && !control::cancelled() && is_transport(&e) => {
+                    let delay = control::backoff(attempt);
+                    eprintln!(
+                        "pull disconnected: {e:#}, reconnect={} delay_ms={}",
+                        attempt + 1,
+                        delay.as_millis()
+                    );
+                    control::wait(delay)?;
+                }
+                v => return v.map(|s| format!("{s} reconnects={attempt}")),
+            }
+        }
+        unreachable!()
+    }
     fn execute(&self, args: &[&str]) -> Result<String> {
         match args {
             [] | ["--help"] | ["help"] => Ok(USAGE.to_string()),
@@ -130,6 +211,15 @@ impl Options {
             ["ipc"] => ipc::run(self),
             ["displays"] => self.adb.displays(),
             ["doctor"] => self.adb.pinned()?.doctor(),
+            ["doctor", "--stress"] => {
+                let selected = self.adb.pinned()?;
+                let mut lines = vec![selected.doctor()?, selected.displays()?];
+                for i in 1..=3 {
+                    control::active()?;
+                    lines.push(format!("sample={i} {}", selected.bench(8)?));
+                }
+                Ok(lines.join("\n"))
+            }
             ["doctor", "--debug-root"] => session::debug_root(&self.adb, self.jar.as_deref()),
             ["adb-bench"] => self.adb.bench(8),
             ["adb-bench", mib] => self.adb.bench(mib.parse()?),
@@ -159,14 +249,28 @@ impl Options {
                 }
                 self.gesture(touch::multi_touch(&tracks, ms.parse()?)?)
             }
-            ["push", local, remote] => data::push(&mut self.session()?.io, local, remote),
-            ["pull", remote, local] => data::pull(&mut self.session()?.io, remote, local),
+            ["push" | "pull", ..] => self.transfer(args, |_| Ok(())),
             ["clip-set", text] => data::set_clip(&mut self.session()?.io, text),
             ["clip-get"] => data::get_clip(&mut self.session()?.io),
             ["stream-bench", params @ ..] => self.stream(params),
             _ => bail!("{USAGE}"),
         }
     }
+}
+fn is_transport(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+        )
+    })
 }
 fn main() -> Result<()> {
     if let Err(e) = interrupt::install() {

@@ -1,4 +1,5 @@
 //! DroidLink wire v1. All integers use network byte order.
+pub mod file;
 pub mod gop;
 pub mod touch;
 pub mod transfer;
@@ -87,7 +88,7 @@ impl Header {
                 Video => (1..=MAX).contains(&n),
                 Stream | Display => n == 24,
                 Stamp => n == 8,
-                FilePut | FileGet => (42..=4137).contains(&n),
+                FilePut | FileGet => (10..=4105).contains(&n),
                 Prefix => n == 40,
                 Proceed => n == 0,
             },

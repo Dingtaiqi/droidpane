@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use droidlink_proto::{
     Header, Kind, MAX_CLIP,
+    file::{self, Progress},
     touch::Event,
     transfer::{self, Receipt},
 };
@@ -43,38 +44,110 @@ pub fn report(op: &str, r: Receipt, start: Instant) -> String {
     )
 }
 
-pub fn push(io: &mut TcpStream, local: &str, remote: &str) -> Result<String> {
-    let mut file = File::open(local)?;
-    ensure!(file.metadata()?.is_file(), "expected regular file");
+fn file_report(op: &str, r: Receipt, offset: u64, start: Instant) -> String {
+    let elapsed = start.elapsed().as_secs_f64();
+    let bytes = r.bytes - offset;
+    let digest = r
+        .sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    format!(
+        "{op} bytes={} resumed={offset} suffix_bytes={bytes} seconds={elapsed:.6} payload_MBps={:.3} sha256={digest}",
+        r.bytes,
+        bytes as f64 / elapsed / 1e6
+    )
+}
+pub fn push(
+    io: &mut TcpStream,
+    local: &str,
+    remote: &str,
+    resume: bool,
+    progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<String> {
+    let mut src = File::open(local)?;
+    let meta = src.metadata()?;
+    ensure!(meta.is_file(), "expected regular file");
     let start = Instant::now();
-    Header::new(Kind::Push, 0, 0).send(io, remote.as_bytes())?;
-    let r = transfer::send(&mut file, io, u64::MAX)?;
-    Header::receive(io, &mut vec![])?.expect(Kind::Ack, 0, 0)?;
-    Ok(report("push", r, start))
+    let (r, offset) = file::upload(io, &mut src, remote, meta.len(), resume, progress)?;
+    Ok(file_report("push", r, offset, start))
 }
 
-pub fn pull(io: &mut TcpStream, remote: &str, local: &str) -> Result<String> {
+fn open_stage(path: &Path, resume: bool) -> Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true);
+    if resume {
+        opts.create(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let stage = opts.open(path)?;
+    ensure!(
+        stage.metadata()?.is_file() && !path.is_symlink(),
+        "invalid partial file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            stage.metadata()?.nlink() == 1,
+            "partial file already linked"
+        );
+    }
+    stage.try_lock().context("transfer already active")?;
+    Ok(stage)
+}
+
+pub fn pull(
+    io: &mut TcpStream,
+    remote: &str,
+    local: &str,
+    resume: bool,
+    progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<String> {
     let dst = Path::new(local);
     ensure!(!dst.try_exists()?, "destination exists");
-    let tmp = dst.with_file_name(format!(".{}.part", crate::session::unique()?));
-    let file = File::create_new(&tmp)?;
+    let name = dst
+        .file_name()
+        .context("missing local file name")?
+        .to_string_lossy();
+    let stage = if resume {
+        format!(".{name}.droidlink.part")
+    } else {
+        format!(".{}.part", crate::session::unique()?)
+    };
+    let tmp = dst.with_file_name(stage);
+    let mut file = open_stage(&tmp, resume)?;
     let start = Instant::now();
-    let result = (move || -> Result<_> {
-        let mut staged = file;
-        Header::new(Kind::Pull, 0, 0).send(io, remote.as_bytes())?;
-        let r = transfer::receive(io, &mut staged, u64::MAX)?;
-        staged.sync_all()?;
-        Ok(r)
-    })();
-    // Atomic no-clobber publication in the same directory. Never truncate dst.
-    let committed = result.and_then(|r| {
+    let initial = file.metadata()?.len();
+    let result = file::download(io, &mut file, remote, resume, progress);
+    if matches!(&result,Err(e) if e.is::<file::Integrity>()) {
+        file.set_len(initial)?;
+    }
+    let committed = result.and_then(|(r, offset)| {
+        file.sync_all()?;
+        ensure!(file.metadata()?.len() == r.bytes, "unexpected staging size");
+        crate::control::active()?;
         fs::hard_link(&tmp, dst)?;
-        Ok(report("pull", r, start))
+        Ok(file_report("pull", r, offset, start))
     });
-    fs::remove_file(&tmp)?;
+    drop(file);
+    if committed.is_ok() || !resume {
+        fs::remove_file(&tmp)?;
+    }
     committed
 }
-
 pub fn set_clip(io: &mut TcpStream, text: &str) -> Result<String> {
     ensure!(text.len() <= MAX_CLIP as usize, "clipboard text too long");
     Header::new(Kind::SetClip, 0, 0).send(io, &[])?;

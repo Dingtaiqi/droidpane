@@ -20,6 +20,7 @@ EXE = sys.argv[1]
 HEADER = struct.Struct(">4sBBHIIQI")
 PAYLOAD = bytes(range(256)) * 2100
 ERRORS = []
+UPLOADED = bytearray()
 
 
 def read(sock, n):
@@ -67,6 +68,43 @@ def respond(sock):
             moves += data[0] == 2
         assert moves >= 2
         send(sock, 3, display=17)
+    elif kind in (17,18):
+        keep,amount=struct.unpack(">BQ",data[:9])
+        path=data[9:]
+        if kind==17:
+            assert amount==len(PAYLOAD)
+            offset=0
+            if keep:
+                offset=len(UPLOADED)
+        else:
+            offset=amount
+        assert 0<=offset<=len(PAYLOAD)
+        digest=hashlib.sha256(PAYLOAD[:offset]).digest()
+        send(sock,19,struct.pack(">Q",offset if kind==17 else len(PAYLOAD))+digest)
+        try:
+            assert frame(sock)==(20,0,0,0,b"")
+            if kind==17:
+                content=UPLOADED if keep else bytearray()
+                while True:
+                    opcode,d,s,_,chunk=frame(sock)
+                    assert d==0 and s==seq
+                    if opcode==12:
+                        assert content==PAYLOAD and hashlib.sha256(content).digest()==chunk
+                        send(sock,3)
+                        break
+                    assert opcode==11
+                    content.extend(chunk)
+                    seq+=1
+            else:
+                for start in range(offset,len(PAYLOAD),65536):
+                    send(sock,11,PAYLOAD[start:start+65536],seq=seq)
+                    seq+=1
+                    if path==b"/disconnect" and offset==0:
+                        return
+                digest=bytes(32) if path==b"/bad" else hashlib.sha256(PAYLOAD).digest()
+                send(sock,12,digest,seq=seq)
+        except (EOFError,ConnectionResetError,BrokenPipeError):
+            assert keep
     elif kind in (9, 13):
         body = bytearray()
         while True:
@@ -200,6 +238,37 @@ def exercise():
         assert not (root / "missing").exists()
         assert not list(root.glob("*.part"))
         assert local.read_bytes() == PAYLOAD
+        partial=root/"resumed"
+        for operation in ("pull","push"):
+            def cancel(phase,done,total,resumed):
+                return phase!="Transfer" or done==0
+            try:
+                if operation=="pull":
+                    client.pull("/file",partial,resume=True,progress=cancel)
+                else:
+                    client.push(local,"/new",resume=True,progress=cancel)
+                raise AssertionError("cancellation ignored")
+            except RuntimeError as e:
+                assert "cancelled" in str(e)
+        assert not partial.exists()
+        assert len(UPLOADED)==262144
+        seen=[]
+        observe=lambda *args:seen.append(args)
+        assert "resumed=65536" in client.pull("/file",partial,resume=True,progress=observe)
+        assert "resumed=262144" in client.push(local,"/new",resume=True,progress=observe)
+        assert partial.read_bytes()==PAYLOAD and seen[-1][1]==len(PAYLOAD)
+        again=root/"again"
+        assert "reconnects=1" in client.pull("/disconnect",again,resume=True)
+        assert again.read_bytes()==PAYLOAD
+        (root/".corrupt.droidlink.part").write_bytes(b"bad")
+        try:
+            client.pull("/file",root/"corrupt",resume=True)
+            raise AssertionError("corrupt prefix accepted")
+        except RuntimeError as e:
+            assert "prefix SHA-256" in str(e)
+        assert not (root/"corrupt").exists()
+        assert (root/".corrupt.droidlink.part").read_bytes()==b"bad"
+        print("Python callbacks + upload/download cancellation + SHA-256 resume + pull reconnect PASS")
     cmd=[EXE,"--serial","TEST","--display","17","stream-bench","--seconds","1","--codec","hevc"]
     summary=subprocess.run(cmd,timeout=20,check=True,capture_output=True,text=True)
     assert "frames=1" in summary.stdout and "reconnects=1" in summary.stdout
@@ -222,8 +291,8 @@ def exercise():
     assert restarted
     assert "ACK" in cli("--jar", "target/android/droidlink-agent.jar", "touch", "0", "1")
     log = (root / "commands").read_text()
-    assert log.count("forward tcp:0") == log.count("forward --remove") == 12
-    assert log.count("chmod 400") == log.count("rm -f") == 12
+    assert log.count("forward tcp:0") == log.count("forward --remove") == 19
+    assert log.count("chmod 400") == log.count("rm -f") == 19
     assert "debug-root" not in log
     result = subprocess.run([EXE, "doctor", "--debug-root"], check=True,
                             capture_output=True, text=True, timeout=20).stdout
@@ -241,7 +310,7 @@ def exercise():
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode != 0 and "did not confirm" in result.stderr
     log = (root / "commands").read_text()
-    assert log.count("chmod 400") == log.count("rm -f") == 16
+    assert log.count("chmod 400") == log.count("rm -f") == 23
     print("Mock pinned device + disconnect + rejected root probe reports + cleanup PASS")
 
 

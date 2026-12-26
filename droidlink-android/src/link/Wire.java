@@ -39,7 +39,7 @@ final class Wire {
         switch(t) {
             case PING: case ACK: case END: case GET_CLIP: case SET_CLIP: valid=n==0;break;
             case STREAM: valid=n==24;break;
-            case FILE_PUT: case FILE_GET: valid=n>=42 && n<=4137;break;
+            case FILE_PUT: case FILE_GET: valid=n>=10 && n<=4105;break;
             case PROCEED: valid=n==0;break;
             case TOUCH: valid=n>=13 && n<=94 && (n-4)%9==0;break;
             case PUSH: case PULL: valid=n>=1 && n<=4096;break;

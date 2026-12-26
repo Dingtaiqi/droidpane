@@ -9,7 +9,7 @@ import java.security.MessageDigest;
 import static link.Wire.*;
 
 public final class Agent {
-    static void serve(Wire w) throws Exception {
+    static void serve(Wire w,LocalSocket channel) throws Exception {
         Frame r=w.read();
         for(int seq=0;;seq++){
             r.expect(PING,0,seq);
@@ -20,6 +20,9 @@ public final class Agent {
         }
         check(r.seq==0,"bad first sequence");
         switch(r.type){
+            case FILE_PUT: case FILE_GET:
+                // Prefix verification can legitimately be idle for a long time.
+                channel.setSoTimeout(0);FilesV2.run(w,r);break;
             case TOUCH: new Input().run(w,r);break;
             case STREAM: Capture.stream(w,r);break;
             case PUSH: case PULL: case GET_CLIP: case SET_CLIP: Data.run(w,r);break;
@@ -58,7 +61,7 @@ public final class Agent {
                 byte[] token=new byte[32];wire.in.readFully(token);
                 check(MessageDigest.isEqual(token,secret),"bad session");
                 watchdog.interrupt();
-                try {serve(wire);}
+                try {serve(wire,socket);}
                 catch(Exception e){
                     Throwable cause=e;
                     while(cause.getCause()!=null)cause=cause.getCause();

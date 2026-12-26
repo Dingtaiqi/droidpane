@@ -11,8 +11,22 @@ use std::{
 fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     conn.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut input = String::new();
-    (&mut conn).take(524289).read_to_string(&mut input)?;
+    let mut first = [0; 1];
+    conn.read_exact(&mut first)?;
+    let duplex = first[0] == b'@';
+    let input = if duplex {
+        let mut n = [0; 4];
+        conn.read_exact(&mut n)?;
+        let n = u32::from_be_bytes(n) as usize;
+        ensure!(n <= 524288, "oversize request");
+        let mut bytes = vec![0; n];
+        conn.read_exact(&mut bytes)?;
+        String::from_utf8(bytes)?
+    } else {
+        let mut s = String::from_utf8(first.to_vec())?;
+        (&mut conn).take(524288).read_to_string(&mut s)?;
+        s
+    };
     ensure!(input.len() <= 524288, "oversize request");
     let mut fields = input.split('\0');
     ensure!(fields.next() == Some(key), "unauthorized request");
@@ -28,7 +42,24 @@ fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
     {
         "ERR\0command unavailable over IPC".to_string()
     } else {
-        match opts.execute(&args) {
+        let result = if duplex {
+            conn.set_nodelay(true)?;
+            conn.set_read_timeout(Some(Duration::from_secs(30)))?;
+            opts.transfer(&args, |p| {
+                writeln!(
+                    conn,
+                    "PROGRESS {:?} {} {} {}",
+                    p.phase, p.done, p.total, p.resumed
+                )?;
+                let mut reply = [0];
+                conn.read_exact(&mut reply)?;
+                ensure!(reply == [b'+'], "cancelled by IPC client");
+                Ok(())
+            })
+        } else {
+            opts.execute(&args)
+        };
+        match result {
             Ok(v) => format!("OK\0{v}"),
             Err(e) => format!("ERR\0{e:#}"),
         }

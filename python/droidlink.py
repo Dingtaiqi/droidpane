@@ -24,7 +24,7 @@ class DroidLink:
             self.proc.stdout.close()
             raise
 
-    def call(self, *args):
+    def call(self, *args, progress=None):
         fields = [self._token, *map(str, args)]
         if any("\0" in field for field in fields):
             raise ValueError("Arguments cannot contain NUL")
@@ -32,10 +32,27 @@ class DroidLink:
         if len(payload) > 524288:
             raise ValueError("Request exceeds 512 KiB")
         with socket.create_connection(self._endpoint, self.timeout) as stream:
-            stream.sendall(payload)
-            stream.shutdown(socket.SHUT_WR)
+            if args and args[0] in ("push", "pull"):
+                # File transfer has no total deadline, including prefix verification.
+                stream.settimeout(None)
+            if progress is None:
+                stream.sendall(payload)
+                stream.shutdown(socket.SHUT_WR)
+            else:
+                stream.sendall(b"@" + len(payload).to_bytes(4, "big") + payload)
             with stream.makefile("rb") as reply:
-                status, _, body = reply.read().decode().partition("\0")
+                if progress is None:
+                    raw = reply.read()
+                else:
+                    while True:
+                        line = reply.readline()
+                        if not line.startswith(b"PROGRESS "):
+                            raw = line + reply.read()
+                            break
+                        _, phase, done, total, resumed = line.decode().split()
+                        keep = progress(phase, int(done), int(total), int(resumed))
+                        stream.sendall(b"-" if keep is False else b"+")
+                status, _, body = raw.decode().partition("\0")
         if status != "OK":
             raise RuntimeError(body or "IPC rejected request")
         return body
@@ -58,11 +75,13 @@ class DroidLink:
     def multi_touch(self, tracks, ms=250):
         return self.call("multi_touch", ms, *(v for path in tracks for v in path))
 
-    def push(self, local, remote):
-        return self.call("push", local, remote)
+    def push(self, local, remote, *, resume=False, progress=None):
+        flags = ["--resume"] if resume else []
+        return self.call("push", local, remote, *flags, progress=progress)
 
-    def pull(self, remote, local):
-        return self.call("pull", remote, local)
+    def pull(self, remote, local, *, resume=False, progress=None):
+        flags = ["--resume"] if resume else []
+        return self.call("pull", remote, local, *flags, progress=progress)
 
     def clip_get(self):
         return self.call("clip-get")
