@@ -152,6 +152,38 @@ impl Gop {
         self.picture = false;
         self.configuration = false;
     }
+    fn complete(&self) -> bool {
+        self.sets[..2 + self.codec as usize]
+            .iter()
+            .all(|s| !s.is_empty())
+    }
+
+    // MediaCodec can describe the same configuration in its output format
+    // and again in one or more codec-config buffers. Compare complete NALs
+    // after normalizing their framing. Never merge a changed partial set
+    // with an earlier complete generation, even if the changed NAL is a PPS.
+    fn update_sets(&mut self, incoming: [Vec<u8>; 3]) {
+        let conflicts = self
+            .sets
+            .iter()
+            .zip(&incoming)
+            .any(|(old, new)| !new.is_empty() && !old.is_empty() && new != old);
+        if self.waiting && self.complete() && !conflicts {
+            // A duplicate startup header before the first IDR of this
+            // generation must not erase a complete set supplied earlier.
+            return;
+        }
+        if !incoming[0].is_empty() || self.complete() || conflicts {
+            self.sets = Default::default();
+        }
+        for (slot, data) in self.sets.iter_mut().zip(incoming) {
+            if !data.is_empty() {
+                *slot = data;
+            }
+        }
+        self.lose_references();
+    }
+
     pub fn push(&mut self, h: Header, data: &[u8]) -> Result<bool> {
         let result = self.append(h, data);
         if result.is_err() {
@@ -172,10 +204,7 @@ impl Gop {
             // Some encoders send complete codec configuration only at
             // startup. Keep it for a subsequent real IDR on this generation.
             self.lose_references();
-            if self.sets[..2 + self.codec as usize]
-                .iter()
-                .any(Vec::is_empty)
-            {
+            if !self.complete() {
                 self.sets = Default::default();
             }
         }
@@ -184,7 +213,7 @@ impl Gop {
         let mut body = Vec::new();
         let mut idr = false;
         let mut delta = false;
-        let mut seen = 0u8;
+        let mut incoming: [Vec<u8>; 3] = Default::default();
         for unit in split(data, self.codec, &mut self.annex)? {
             ensure!(valid_header(unit, self.codec), "invalid NAL header");
             let typ = if self.codec == 0 {
@@ -208,34 +237,24 @@ impl Gop {
             if let Some(i) = set {
                 ensure!(!idr && !delta, "parameter set after slices");
                 ensure!(unit.len() <= CSD_LIMIT, "excessive codec configuration");
-                if seen & (1 << i) == 0 {
-                    if i == 0 {
-                        self.sets = Default::default();
-                    }
-                    self.sets[i].clear();
-                    seen |= 1 << i;
-                }
                 ensure!(
-                    self.sets[i].len() + unit.len() + 4 <= CSD_LIMIT,
+                    incoming[i].len() + unit.len() + 4 <= CSD_LIMIT,
                     "oversize parameter set"
                 );
-                self.sets[i].extend(START);
-                self.sets[i].extend(unit);
-                self.waiting = true;
-                self.bytes.clear();
-                self.prefix = 0;
+                incoming[i].extend(START);
+                incoming[i].extend(unit);
             } else {
                 body.push(unit);
             }
         }
         ensure!(!(idr && delta), "mixed IDR and non-IDR AU");
         self.picture = idr || delta;
-        self.configuration = seen != 0;
+        self.configuration = incoming.iter().any(|v| !v.is_empty());
+        if self.configuration {
+            self.update_sets(incoming);
+        }
         if idr {
-            if self.sets[..2 + self.codec as usize]
-                .iter()
-                .any(Vec::is_empty)
-            {
+            if !self.complete() {
                 return Ok(false);
             }
             self.bytes.clear();
@@ -377,6 +396,69 @@ mod tests {
         assert_eq!(g.bytes().len(), 28);
         assert!(g.push(h(7), b"broken").is_err());
         assert!(g.bytes().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn format_plus_duplicate_config_preserves_the_pending_idr() -> Result<()> {
+        let mut g = Gop::new(0)?;
+        assert!(!g.push(h(0), C)?);
+        // A second encoder path repeats only the initial SPS, in another framing.
+        let mut repeat = h(1);
+        repeat.flags = crate::CONFIG;
+        assert!(!g.push(repeat, &[0, 0, 0, 2, 0x67, 1])?);
+        assert!(g.push(h(2), I)?);
+        assert_eq!(g.config_len(), 12);
+        assert_eq!(
+            g.bytes(),
+            [
+                0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3
+            ]
+        );
+        assert!(g.push(h(3), P)?);
+        let mut combined = h(4);
+        combined.flags = crate::KEY | crate::CONFIG;
+        let updated = [0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 7];
+        assert!(g.push(combined, &[updated.as_slice(), I].concat())?);
+        assert_eq!(g.first_seq(), 4);
+        assert_eq!(g.bytes()[11], 7);
+        assert_eq!(&g.bytes()[12..], I);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_pps_cannot_borrow_old_sps_even_if_bundled_with_idr() -> Result<()> {
+        let mut g = Gop::new(0)?;
+        assert!(g.push(h(0), &[C, I].concat())?);
+        let new_pps: &[u8] = &[0, 0, 1, 0x68, 7];
+        assert!(!g.push(h(1), &[new_pps, I].concat())?);
+        assert!(g.bytes().is_empty() && g.configuration_changed());
+        assert!(!g.push(h(2), I)?);
+        assert!(!g.push(h(3), &C[..5])?);
+        assert!(!g.push(h(4), new_pps)?);
+        assert!(g.push(h(5), I)?);
+        assert_eq!(g.bytes()[11], 7);
+        Ok(())
+    }
+
+    #[test]
+    fn hevc_changed_sps_requires_a_complete_vps_sps_pps_chain() -> Result<()> {
+        let mut g = Gop::new(1)?;
+        let nal = |t: u8, v: u8| [0, 0, 0, 1, t << 1, 1, v];
+        let full = [nal(32, 1), nal(33, 2), nal(34, 3)].concat();
+        let idr = nal(19, 4);
+        assert!(g.push(h(0), &[full.as_slice(), &idr].concat())?);
+        assert!(!g.push(h(1), &nal(33, 5))?);
+        assert!(!g.push(h(2), &nal(34, 6))?);
+        assert!(!g.push(h(3), &idr)?);
+        assert!(!g.push(h(4), &nal(32, 1))?);
+        assert!(!g.push(h(5), &nal(33, 5))?);
+        assert!(!g.push(h(6), &nal(34, 6))?);
+        assert!(g.push(h(7), &idr)?);
+        assert_eq!(
+            g.bytes(),
+            [nal(32, 1), nal(33, 5), nal(34, 6), idr].concat()
+        );
         Ok(())
     }
 }
