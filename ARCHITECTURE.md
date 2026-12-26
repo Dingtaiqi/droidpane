@@ -1,0 +1,38 @@
+# DroidLink v1 架构与验证计划
+
+目标为 Linux/Windows x64 上的命令行引擎与 shell 身份的 Android Agent。设备必须由机主授权 ADB。默认命令 displays、doctor、adb-bench 只使用已有 adb，均不部署代码。连接真实设备的验收仅限这三项。
+
+```text
+Python 标准库 ─ loopback IPC ─┐
+CLI ─────────────────────────┤
+                  droidlink-host ─ adb shell / exec-out (只读探测)
+                      │  └─ Win32 named mapping + mutex ─ 外部消费者
+                  droidlink-proto
+                      │  adb forward tcp:0 → 独立 localabstract socket
+              droidlink-android / app_process / shell UID
+                      ├─ DisplayManager → Surface → MediaCodec
+                      ├─ MotionEvent → InputManager
+                      └─ SHA-256 分块文件与剪贴板
+```
+
+## 会话与身份
+
+普通会话按设备序列号选择 → 部署唯一临时 JAR → app_process → 随机抽象套接字 → 临时转发 → PING/PONG → 一项操作 → 关闭连接并回收转发与临时 JAR。并行进程可分别服务不同屏或数据通道，视频、输入、文件不共用阻塞队列。Windows 直接从 EXE 内存经 adb 标准输入部署，不在宿主解压 JAR。支持显式指定预编译 JAR 用 adb push 部署。断开后视频可重新启动有界次数，操作型命令不自动重放。Android 端只接受 shell 或 adbd 的 UID。单次会话有截止时间。仅 doctor --debug-root 能显式执行固定的额外只读探针。探针不参与一般会话。
+
+## ABI 与状态机
+
+* 帧头固定 28 字节，网络字节序。0..4 为 DLNK，4 为版本 1，5 为类型，6 为 u16 flags，8 为 u32 display_id，12 为 u32 seq，16 为 u64 pts_us，24 为 u32 payload_len。最大 8 MiB。长度校验先于分配。视频保留编码器时间与 key/config 位，控制消息以 PING/PONG 探测 RTT。文件和剪贴板按块递增序号，结束帧带 SHA-256，接收方核对后才提交。
+* 触控传完整快照。DOWN 从空集建立 downTime，POINTER_DOWN 新增一个 ID，MOVE 保持 ID 集，POINTER_UP 事件仍含抬起者，事件后删除，最后 UP 清空。最多 10 指，ID 为 0..31。保序插值且移动至少有两个采样。Android 按单调时钟安排注入，异常退出尽力 CANCEL。
+* Windows 64 位小端命名映射采用 64 字节元数据和最大 8 MiB 的单帧。独立同名后缀互斥体保证读写互斥。消费者持锁直接读，对慢读者优先丢帧，禁用无锁裸访问。Linux 提供协议接收、文件及 CLI，映射仅在 Windows 启用。
+* Python 客户端仅访问回环，有限请求大小与超时。IPC 无远程 shell 或任意命令入口。
+
+## 离线编译与测试矩阵
+
+CT 104 已核验 JDK 21、Android 36/37.0、build-tools 36.0.0/36.1.0、Rust 1.100.1、Windows GNU target 与离线 Cargo 缓存。锁文件固定依赖。通过上级 serial 全局互斥构建，jobs=2。JDK → javac → D8 → JAR，Rust include_bytes! 嵌入。
+
+1. Rust 测试覆盖黄金帧、短读、截断、类型与长度错误、多屏路由、指针顺序、插值端点、流校验与错误路径。
+2. JVM 测试检查同一协议、状态机、传输分块与异常。离线 DEX 构建检查产物。
+3. Linux/Windows 运行真实 TCP 模拟流、双向分块及多指测试。Win32 映射由独立消费者校验。clippy -D warnings 与 fmt 为门禁。
+4. 真实设备仅只读探测与 ADB 内存回显。采集、注入、文件、剪贴板、Root 与厂商隐藏 API 兼容性需另行授权后在测试机验证。不得将模拟结果当作真机性能。
+
+Android 实现参考 AOSP [DisplayManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/display/DisplayManager.java) 中指定源屏的镜像接口与 [InputManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/input/InputManager.java) 的同步注入入口。受平台权限与厂商实现限制，拒绝时明确返回错误。
