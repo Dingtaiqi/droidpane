@@ -101,12 +101,20 @@ impl Gop {
     pub fn config_len(&self) -> usize {
         self.prefix
     }
-    pub fn reset(&mut self) {
-        self.sets = Default::default();
+    fn lose_references(&mut self) {
         self.waiting = true;
         self.bytes.clear();
         self.prefix = 0;
+        self.first = 0;
+        self.last = 0;
+    }
+    /// Invalidate the entire display/codec generation, including parameter
+    /// sets. A missing delta alone only invalidates dependent pictures.
+    pub fn reset(&mut self) {
+        self.lose_references();
+        self.sets = Default::default();
         self.next = None;
+        self.display = None;
     }
     pub fn push(&mut self, h: Header, data: &[u8]) -> Result<bool> {
         let result = self.append(h, data);
@@ -125,7 +133,15 @@ impl Gop {
             "display changed"
         );
         if self.next.is_some_and(|n| n != h.seq) {
-            self.reset();
+            // Some encoders send complete codec configuration only at
+            // startup. Keep it for a subsequent real IDR on this generation.
+            self.lose_references();
+            if self.sets[..2 + self.codec as usize]
+                .iter()
+                .any(Vec::is_empty)
+            {
+                self.sets = Default::default();
+            }
         }
         self.display = Some(h.display);
         self.next = Some(h.seq.wrapping_add(1));
@@ -246,9 +262,28 @@ mod tests {
         assert_eq!(g.first_seq(), 21);
         assert!(!g.push(h(23), P)?);
         assert!(g.bytes().is_empty());
-        assert!(!g.push(h(24), I)?);
+        assert!(g.push(h(24), I)?);
+        assert_eq!(g.bytes(), head);
         assert!(g.push(h(25), &[C, I].concat())?);
         assert_eq!(g.bytes(), head);
+        Ok(())
+    }
+    #[test]
+    fn generation_reset_and_partial_configuration_cannot_reuse_stale_headers() -> Result<()> {
+        let mut g = Gop::new(0)?;
+        assert!(g.push(h(0), &[C, I].concat())?);
+        g.reset();
+        assert!(!g.push(h(1), I)?);
+        assert!(!g.push(h(2), &C[..5])?);
+        assert!(!g.push(h(4), &C[5..])?);
+        assert!(!g.push(h(5), I)?);
+        assert!(g.push(h(6), &[C, I].concat())?);
+        let other = Header::new(Kind::Video, 4, 7);
+        assert!(g.push(other, I).is_err());
+        assert!(g.bytes().is_empty());
+        g.reset();
+        assert!(!g.push(other, I)?);
+        assert!(g.push(Header::new(Kind::Video, 4, 8), &[C, I].concat())?);
         Ok(())
     }
     #[test]
