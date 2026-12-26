@@ -15,6 +15,36 @@ final class Capture {
         check(width>=64 && width<=8192 && height>=64 && height<=8192 &&
             (width|height)%2==0 && fps>=1 && fps<=240 && bps>=64000 &&
             bps<=200000000 && seconds>=1 && seconds<=600 && (codec==0||codec==1),"invalid stream config");
+        Capture c=new Capture();
+        c.screens=new Screens(request.display,width,height);
+        long until=SystemClock.elapsedRealtime()+1000L*seconds;
+        c.poll(w,request.display);
+        while(SystemClock.elapsedRealtime()<until){
+            Screens.Mode mode=c.screens.source();
+            if(mode==null){
+                SystemClock.sleep(250);
+                c.poll(w,request.display);
+                continue;
+            }
+            int[] size=mode.encoded(width,height);
+            c.capture(w,request.display,size[0],size[1],fps,bps,until,codec);
+        }
+        w.empty(END,request.display,c.seq);
+    }
+
+    private Screens screens;
+    private int seq;
+    private long lastPoll, lastMessage;
+
+    private boolean poll(Wire w,int display) throws Exception {
+        lastPoll=SystemClock.elapsedRealtime();
+        if(lastPoll-lastMessage>=1000){
+            w.empty(PONG,display,seq);lastMessage=lastPoll;
+        }
+        return screens.update(w,Screens.snapshot());
+    }
+
+    private void capture(Wire w,int display,int width,int height,int fps,int bps,long until,int codec) throws Exception {
         String mime=codec==0?MediaFormat.MIMETYPE_VIDEO_AVC:MediaFormat.MIMETYPE_VIDEO_HEVC;
         MediaFormat fmt=MediaFormat.createVideoFormat(mime,width,height);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
@@ -22,6 +52,7 @@ final class Capture {
         fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER,fps);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE,bps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
+        fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,1000000L/fps);
         String name=null;
         for(MediaCodecInfo ci:new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()){
@@ -41,15 +72,15 @@ final class Capture {
             surface=encoder.createInputSurface();
             mirror=(VirtualDisplay)DisplayManager.class.getMethod("createVirtualDisplay",
                 String.class,int.class,int.class,int.class,Surface.class)
-                .invoke(null,"DroidLink",width,height,request.display,surface);
+                .invoke(null,"DroidLink",width,height,display,surface);
             check(mirror!=null,"mirror unavailable");
             encoder.start();
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
-            int seq=0;
             byte[] bytes=new byte[65536];
-            long until=SystemClock.elapsedRealtime()+1000L*seconds;
             while(SystemClock.elapsedRealtime()<until){
+                if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w,display)) return;
                 int idx=encoder.dequeueOutputBuffer(info,50000);
+                long encodedUs=System.nanoTime()/1000;
                 if(idx<0) continue;
                 try{
                     if(info.size==0) continue;
@@ -58,10 +89,12 @@ final class Capture {
                     ByteBuffer data=encoder.getOutputBuffer(idx);
                     data.position(info.offset);data.limit(info.offset+info.size);
                     data.get(bytes,0,info.size);
-                    w.send(VIDEO,info.flags&3,request.display,seq++,info.presentationTimeUs,bytes,info.size);
+                    lastMessage=SystemClock.elapsedRealtime();
+                    byte[] stamp=ByteBuffer.allocate(8).putLong(encodedUs).array();
+                    w.send(STAMP,0,display,seq,System.nanoTime()/1000,stamp,8);
+                    w.send(VIDEO,info.flags&3,display,seq++,info.presentationTimeUs,bytes,info.size);
                 } finally {encoder.releaseOutputBuffer(idx,false);}
             }
-            w.empty(END,request.display,seq);
         } finally {
             try {if(mirror!=null)mirror.release();}
             finally { try {if(surface!=null)surface.release();} finally { encoder.release(); } }

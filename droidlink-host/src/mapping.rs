@@ -1,14 +1,18 @@
 //! Single publisher, external readers. Both sides hold a kernel mutex while
 //! accessing the mapped bytes. A reader never receives a mutable slice.
+use crate::video::Geometry;
 use anyhow::{Result, bail, ensure};
-use droidlink_proto::{Header, MAX};
+use droidlink_proto::{
+    Header,
+    gop::{CAPACITY, Gop},
+};
 use std::{io, ptr};
 use windows_sys::Win32::{
     Foundation::*,
     System::{Memory::*, Threading::*},
 };
 
-const SIZE: usize = 64 + MAX;
+const SIZE: usize = 64 + CAPACITY;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -116,49 +120,79 @@ impl Drop for Mapping {
 pub struct Publisher {
     mapping: Mapping,
     pub name: String,
+    codec: u32,
+    previous: Option<(u32, usize)>,
 }
 impl Publisher {
-    pub fn new(display: u32) -> Result<Self> {
+    pub fn new(display: u32, codec: u32) -> Result<Self> {
         let name = format!(
             "Local\\DroidLink-{}-{display}-{}",
             std::process::id(),
             crate::session::unique()?
         );
         let mapping = Mapping::open(&name, true)?;
-        Ok(Self { mapping, name })
+        Ok(Self {
+            mapping,
+            name,
+            codec,
+            previous: None,
+        })
     }
-    pub fn publish(&mut self, h: Header, dimensions: [u32; 3], data: &[u8]) -> Result<bool> {
-        ensure!(
-            !data.is_empty() && data.len() <= MAX,
-            "invalid video length"
-        );
+    pub fn publish(&mut self, h: Header, mode: Geometry, gop: Option<&Gop>) -> Result<bool> {
+        if gop.is_none() {
+            self.previous = None;
+        }
         let Some(_lock) = self.mapping.acquire(2)? else {
             return Ok(false);
         };
-        let [width, height, codec] = dimensions;
         let mut meta = [0; 64];
-        meta[..4].copy_from_slice(b"DLFB");
-        for (i, v) in [
-            1,
-            h.display,
-            h.seq,
-            h.flags as u32,
-            data.len() as u32,
-            width,
-            height,
-        ]
-        .iter()
-        .enumerate()
-        {
-            meta[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        let p = self.mapping.view.Value.cast::<u8>();
+        if let Some(g) = gop {
+            let data = g.bytes();
+            ensure!(
+                (1..=CAPACITY).contains(&data.len()) && g.last_seq() == h.seq,
+                "invalid GOP"
+            );
+            let offset = match self.previous {
+                Some((first, n)) if first == g.first_seq() && n <= data.len() => n,
+                _ => 0,
+            };
+            meta[..4].copy_from_slice(b"DLFB");
+            for (i, v) in [
+                2,
+                h.display,
+                h.seq,
+                h.flags as u32,
+                data.len() as u32,
+                mode.width,
+                mode.height,
+                h.pts_us as u32,
+                (h.pts_us >> 32) as u32,
+                self.codec,
+                g.first_seq(),
+                g.config_len() as u32,
+                mode.rotation,
+                mode.native_width,
+                mode.native_height,
+            ]
+            .iter()
+            .enumerate()
+            {
+                meta[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            // SAFETY: the mapping spans SIZE. Copy only the missing suffix of
+            // the same immutable prefix, or the whole GOP after a new IDR.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    p.add(64 + offset),
+                    data.len() - offset,
+                );
+            }
+            self.previous = Some((g.first_seq(), data.len()));
         }
-        meta[32..40].copy_from_slice(&h.pts_us.to_le_bytes());
-        meta[40..44].copy_from_slice(&codec.to_le_bytes());
-        // SAFETY: write-enabled view spans SIZE, payload is bounded above and
-        // comes from a private Rust allocation. The mutex covers both copies.
+        // SAFETY: kernel mutex is held until both bytes and metadata are ready.
         unsafe {
-            let p = self.mapping.view.Value.cast::<u8>();
-            ptr::copy_nonoverlapping(data.as_ptr(), p.add(64), data.len());
             ptr::copy_nonoverlapping(meta.as_ptr(), p, 64);
         }
         Ok(true)
@@ -170,22 +204,42 @@ pub fn inspect(name: &str) -> Result<String> {
     let _lock = map
         .acquire(2000)?
         .ok_or_else(|| anyhow::anyhow!("view busy"))?;
-    // SAFETY: the mapping spans SIZE and the mutex prevents mutation during
-    // this immutable borrow. No borrowed bytes outlive the lock or mapping.
+    // SAFETY: mapping spans SIZE. No borrowed bytes outlive the mutex guard.
     let b = unsafe { std::slice::from_raw_parts(map.view.Value.cast::<u8>(), SIZE) };
     let field = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    ensure!(&b[..4] == b"DLFB" && field(4) == 1, "frame not ready");
+    ensure!(&b[..4] == b"DLFB" && field(4) == 2, "GOP not ready");
     let n = field(20) as usize;
-    ensure!((1..=MAX).contains(&n), "invalid frame length");
+    ensure!(
+        (1..=CAPACITY).contains(&n)
+            && field(44) <= field(12)
+            && field(48) > 0
+            && (field(48) as usize) < n,
+        "invalid GOP header"
+    );
     Ok(format!(
-        "display={} seq={} flags={} bytes={n} width={} height={} codec={} pts_us={} sha256={:x}",
+        "display={} first={} seq={} bytes={n} config={} width={} height={} codec={} rotation={} sha256={:x}",
         field(8),
+        field(44),
         field(12),
-        field(16),
+        field(48),
         field(24),
         field(28),
         field(40),
-        u64::from_le_bytes(b[32..40].try_into()?),
+        field(52),
         Sha256::digest(&b[64..64 + n])
     ))
+}
+
+/// Separate process holds a read lock to exercise real backpressure.
+pub fn hold(name: &str) -> Result<String> {
+    use std::io::Write;
+    let map = Mapping::open(name, false)?;
+    let _lock = map
+        .acquire(2000)?
+        .ok_or_else(|| anyhow::anyhow!("view busy"))?;
+    println!("LOCKED");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(String::new())
 }

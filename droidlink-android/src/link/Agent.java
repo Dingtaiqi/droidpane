@@ -10,9 +10,14 @@ import static link.Wire.*;
 
 public final class Agent {
     static void serve(Wire w) throws Exception {
-        Frame ping=w.read();ping.expect(PING,0,0);
-        w.send(PONG,0,0,0,ping.us,new byte[0],0);
         Frame r=w.read();
+        for(int seq=0;;seq++){
+            r.expect(PING,0,seq);
+            w.send(PONG,0,0,seq,System.nanoTime()/1000,new byte[0],0);
+            r=w.read();
+            if(r.type!=PING)break;
+            check(seq<5,"too many clock samples");
+        }
         check(r.seq==0,"bad first sequence");
         switch(r.type){
             case TOUCH: new Input().run(w,r);break;

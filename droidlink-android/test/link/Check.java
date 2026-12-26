@@ -31,6 +31,18 @@ public final class Check {
             w.transmit(new ByteArrayInputStream(result.toByteArray()),2*CHUNK);
             return;
         }
+        ByteArrayOutputStream changes=new ByteArrayOutputStream();
+        Wire displayWire=new Wire(null,changes);
+        Screens screens=new Screens(17,720,1280);
+        Map<Integer,Screens.Mode> displays=Map.of(17,new Screens.Mode(1080,1920,0));
+        check(screens.update(displayWire,displays),"target missing");
+        check(!screens.update(displayWire,displays),"duplicate event");
+        check(screens.update(displayWire,Map.of(17,new Screens.Mode(720,1280,0))),"resize");
+        check(screens.update(displayWire,Map.of(17,new Screens.Mode(1280,720,1))),"rotate");
+        check(Arrays.equals(screens.source().encoded(720,1280),new int[]{1280,720}),"rotation bounds");
+        check(screens.update(displayWire,Map.of()),"remove");
+        check(screens.source()==null && changes.size()==4*52,"event sequence");
+        System.out.println("JVM display add/resize/rotation/removal PASS");
         String display="echo mDisplayId=0",input="echo DispatchEnabled=1";
         probe("2000",display,input,71);
         probe("0","echo unrelated",input,74);

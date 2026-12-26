@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import traceback
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
@@ -37,8 +38,8 @@ def frame(sock):
     return kind, display, seq, us, read(sock, n)
 
 
-def send(sock, kind, data=b"", display=0, seq=0):
-    sock.sendall(HEADER.pack(b"DLNK", 1, kind, 0, display, seq, 0, len(data)) + data)
+def send(sock, kind, data=b"", display=0, seq=0, us=0, flags=0):
+    sock.sendall(HEADER.pack(b"DLNK", 1, kind, flags, display, seq, us, len(data)) + data)
 
 
 def respond(sock):
@@ -49,6 +50,11 @@ def respond(sock):
         kind, display, seq, us, data = frame(sock)
     except EOFError:
         return  # Existing local destination was rejected.
+    if kind == 1:
+        for i in range(1,6):
+            assert (kind, display, seq) == (1,0,i)
+            send(sock,2,seq=i,us=time.monotonic_ns()//1000)
+            kind,display,seq,us,data=frame(sock)
     assert seq == 0
     if kind == 8:
         assert (display, us, data[0]) == (17, 0, 0)
@@ -86,8 +92,27 @@ def respond(sock):
         if not restarted:
             restarted = True
             return
-        send(sock, 6, b"simulated", display=17)
-        send(sock, 7, display=17, seq=1)
+        scene = [
+           (17, 1,720,1280,0,720,1280), (21,1,100,300,0,100,300),
+           (17, 3,900,1600,0,720,1280), (17,4,1600,900,1,1280,720),
+           (21, 2,0,0,0,0,0), (17,2,0,0,0,0,0),
+           (17, 1,720,1280,0,720,1280),
+        ]
+        for index,(screen,*event) in enumerate(scene):
+            send(sock,16,struct.pack(">6I",*event),display=screen,seq=index)
+        if (root/"freeze").exists():
+            (root/"capturing").touch()
+            try:
+                assert sock.recv(1)==b""
+            except ConnectionResetError:
+                pass  # Cancellation may terminate the socket via RST.
+            return
+        for packet,types in enumerate([(32,33,34),(19,)]):
+            now=time.monotonic_ns()//1000
+            payload=b"".join(bytes([0,0,0,1,t*2,1,9]) for t in types)
+            send(sock,15,struct.pack(">Q",now),17,packet,now)
+            send(sock,6,payload,17,packet,now-100,2 if packet==0 else 1)
+        send(sock, 7, display=17, seq=2)
     else:
         raise AssertionError(kind)
 
@@ -175,12 +200,30 @@ def exercise():
         assert not (root / "missing").exists()
         assert not list(root.glob("*.part"))
         assert local.read_bytes() == PAYLOAD
-    assert "frames=1" in cli("stream-bench", "--seconds", "1", "--codec", "hevc")
+    cmd=[EXE,"--serial","TEST","--display","17","stream-bench","--seconds","1","--codec","hevc"]
+    summary=subprocess.run(cmd,timeout=20,check=True,capture_output=True,text=True)
+    assert "frames=1" in summary.stdout and "reconnects=1" in summary.stdout
+    assert "invalid_clock_samples=0" in summary.stdout
+    for key in ("delay_ms=200","rotated","resized","removed","added"):
+        assert key in summary.stderr
+    (root/"freeze").touch()
+    stalled=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try:
+        deadline=time.monotonic()+5
+        while not (root/"capturing").exists():
+            assert time.monotonic()<deadline
+            time.sleep(0.01)
+        stalled.terminate()
+        _,err=stalled.communicate(timeout=5)
+        assert stalled.returncode==1 and "reconnect=" not in err
+    finally:
+        stalled.kill();stalled.wait()
+    print("Mock ADB stream recovery + multi-display transitions + SIGTERM cleanup PASS")
     assert restarted
     assert "ACK" in cli("--jar", "target/android/droidlink-agent.jar", "touch", "0", "1")
     log = (root / "commands").read_text()
-    assert log.count("forward tcp:0") == log.count("forward --remove") == 11
-    assert log.count("chmod 400") == log.count("rm -f") == 11
+    assert log.count("forward tcp:0") == log.count("forward --remove") == 12
+    assert log.count("chmod 400") == log.count("rm -f") == 12
     assert "debug-root" not in log
     result = subprocess.run([EXE, "doctor", "--debug-root"], check=True,
                             capture_output=True, text=True, timeout=20).stdout
@@ -198,7 +241,7 @@ def exercise():
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode != 0 and "did not confirm" in result.stderr
     log = (root / "commands").read_text()
-    assert log.count("chmod 400") == log.count("rm -f") == 15
+    assert log.count("chmod 400") == log.count("rm -f") == 16
     print("Mock pinned device + disconnect + rejected root probe reports + cleanup PASS")
 
 

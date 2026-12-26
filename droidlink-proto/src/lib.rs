@@ -29,15 +29,21 @@ pub enum Kind {
     Digest,
     SetClip,
     GetClip,
+    Stamp,
+    Display,
+    FilePut,
+    FileGet,
+    Prefix,
+    Proceed,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 14] = [
+        const KINDS: [Kind; 20] = [
             Ping, Pong, Ack, Error, Stream, Video, End, Touch, Push, Pull, Block, Digest, SetClip,
-            GetClip,
+            GetClip, Stamp, Display, FilePut, FileGet, Prefix, Proceed,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -79,7 +85,11 @@ impl Header {
                 Block => (1..=BLOCK).contains(&n),
                 Push | Pull | Error => (1..=4096).contains(&n),
                 Video => (1..=MAX).contains(&n),
-                Stream => n == 24,
+                Stream | Display => n == 24,
+                Stamp => n == 8,
+                FilePut | FileGet => (42..=4137).contains(&n),
+                Prefix => n == 40,
+                Proceed => n == 0,
             },
             "invalid {:?} length {n}",
             self.kind

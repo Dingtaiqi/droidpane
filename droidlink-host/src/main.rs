@@ -8,6 +8,7 @@ mod ipc;
 mod mapping;
 mod offline;
 mod session;
+mod telemetry;
 mod video;
 use anyhow::{Context, Result, bail, ensure};
 use droidlink_proto::touch;
@@ -16,7 +17,7 @@ use session::Session;
 const USAGE: &str = "droidlink [--serial SERIAL] [--display ID] [--jar FILE] COMMAND
 
 Offline
-  self-test [frames]                 TCP + touch + transfer (+ Windows mapping)
+  self-test [--stress] [frames]                 TCP + touch + transfer (+ Windows mapping)
   frame-info NAME                    Windows read-only frame inspector
 Read-only ADB (never deploys)
   displays | doctor | adb-bench [MiB]
@@ -118,8 +119,12 @@ impl Options {
     fn execute(&self, args: &[&str]) -> Result<String> {
         match args {
             [] | ["--help"] | ["help"] => Ok(USAGE.to_string()),
-            ["self-test"] => offline::run(512),
-            ["self-test", n] => offline::run(n.parse()?),
+            ["self-test"] => offline::run(512, false),
+            ["self-test", "--stress"] => offline::run(4096, true),
+            ["self-test", "--stress", n] => offline::run(n.parse()?, true),
+            #[cfg(windows)]
+            ["hold-test-map", name] => mapping::hold(name),
+            ["self-test", n] => offline::run(n.parse()?, false),
             #[cfg(windows)]
             ["frame-info", name] => mapping::inspect(name),
             ["ipc"] => ipc::run(self),

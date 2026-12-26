@@ -5,7 +5,7 @@ import java.security.*;
 
 final class Wire {
     static final int PING=1,PONG=2,ACK=3,ERROR=4,STREAM=5,VIDEO=6,END=7,TOUCH=8,
-        PUSH=9,PULL=10,BLOCK=11,DIGEST=12,SET_CLIP=13,GET_CLIP=14;
+        PUSH=9,PULL=10,BLOCK=11,DIGEST=12,SET_CLIP=13,GET_CLIP=14,STAMP=15,DISPLAY=16,FILE_PUT=17,FILE_GET=18,PREFIX=19,PROCEED=20;
     static final int CHUNK=256*1024, MAX=8*1024*1024;
     final DataInputStream in;
     final DataOutputStream out;
@@ -39,6 +39,8 @@ final class Wire {
         switch(t) {
             case PING: case ACK: case END: case GET_CLIP: case SET_CLIP: valid=n==0;break;
             case STREAM: valid=n==24;break;
+            case FILE_PUT: case FILE_GET: valid=n>=42 && n<=4137;break;
+            case PROCEED: valid=n==0;break;
             case TOUCH: valid=n>=13 && n<=94 && (n-4)%9==0;break;
             case PUSH: case PULL: valid=n>=1 && n<=4096;break;
             case BLOCK: valid=n>=1 && n<=CHUNK;break;
@@ -54,7 +56,7 @@ final class Wire {
         out.writeInt(0x444c4e4b);out.writeByte(1);out.writeByte(t);out.writeShort(flags);
         out.writeInt(d);out.writeInt(s);out.writeLong(u);out.writeInt(n);
         out.write(b,0,n);
-        if (t!=BLOCK) out.flush();
+        if (t!=BLOCK && t!=STAMP) out.flush();
     }
     void empty(int t,int d,int seq) throws IOException {
         send(t,0,d,seq,0,new byte[0],0);

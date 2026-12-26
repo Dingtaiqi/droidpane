@@ -23,7 +23,7 @@ fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
     }
     let reply = if matches!(
         args.first().copied(),
-        Some("ipc" | "frame-info" | "stream-bench" | "self-test")
+        Some("hold-test-map" | "ipc" | "frame-info" | "stream-bench" | "self-test")
     ) || args.contains(&"--debug-root")
     {
         "ERR\0command unavailable over IPC".to_string()
