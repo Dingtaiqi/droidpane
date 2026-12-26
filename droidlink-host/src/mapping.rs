@@ -117,8 +117,34 @@ impl Drop for Mapping {
         }
     }
 }
+// A reader can hold the data mutex longer than the disconnect budget.
+// A separate manual-reset event invalidates the view without touching
+// protected memory. Open it only while inspecting a locked snapshot.
+fn retirement_event(name: &str) -> Result<Option<Owned>> {
+    let event = wide(&format!("{name}-Retired"));
+    // SAFETY: the name is NUL terminated and the handle, if opened, is owned.
+    let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, event.as_ptr()) };
+    if h.is_null() && unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    Ok(Some(Owned::new(h)?))
+}
+
+fn active(name: &str) -> Result<bool> {
+    let Some(event) = retirement_event(name)? else {
+        return Ok(false);
+    };
+    // SAFETY: the event remains open throughout this nonblocking poll.
+    match unsafe { WaitForSingleObject(event.0, 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(io::Error::last_os_error().into()),
+    }
+}
+
 pub struct Publisher {
     mapping: Mapping,
+    retired: Owned,
     pub name: String,
     codec: u32,
     previous: Option<(u32, usize)>,
@@ -131,8 +157,17 @@ impl Publisher {
             crate::session::unique()?
         );
         let mapping = Mapping::open(&name, true)?;
+        let event = wide(&format!("{name}-Retired"));
+        // SAFETY: NUL-terminated name, default security, manual reset and
+        // initially unsignaled. A reused named event cannot be trusted.
+        let retired = unsafe {
+            let owned = Owned::new(CreateEventW(ptr::null(), 1, 0, event.as_ptr()))?;
+            ensure!(GetLastError() != ERROR_ALREADY_EXISTS, "event exists");
+            owned
+        };
         Ok(Self {
             mapping,
+            retired,
             name,
             codec,
             previous: None,
@@ -200,6 +235,11 @@ impl Publisher {
 }
 impl Drop for Publisher {
     fn drop(&mut self) {
+        // SAFETY: the publisher still owns the event. Signal before trying
+        // to clear the header so a busy reader can notice immediately.
+        unsafe {
+            SetEvent(self.retired.0);
+        }
         // A separate reader may keep the old mapping alive across reconnects.
         // Do not leave a valid-looking snapshot when we can retire it safely.
         if let Ok(Some(_guard)) = self.mapping.acquire(100) {
@@ -214,6 +254,7 @@ pub fn inspect(name: &str) -> Result<String> {
     let _lock = map
         .acquire(2000)?
         .ok_or_else(|| anyhow::anyhow!("view busy"))?;
+    ensure!(active(name)?, "GOP not ready");
     // SAFETY: mapping spans SIZE. No borrowed bytes outlive the mutex guard.
     let b = unsafe { std::slice::from_raw_parts(map.view.Value.cast::<u8>(), SIZE) };
     let field = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
@@ -247,6 +288,7 @@ pub fn hold(name: &str) -> Result<String> {
     let _lock = map
         .acquire(2000)?
         .ok_or_else(|| anyhow::anyhow!("view busy"))?;
+    ensure!(active(name)?, "GOP not ready");
     println!("LOCKED");
     io::stdout().flush()?;
     let mut line = String::new();
@@ -259,11 +301,8 @@ mod tests {
     use super::*;
     use droidlink_proto::Kind;
 
-    #[test]
-    fn publisher_exit_invalidates_reader_held_view() -> Result<()> {
+    fn ready_publisher() -> Result<Publisher> {
         let mut publisher = Publisher::new(17, 0)?;
-        let name = publisher.name.clone();
-        let reader = Mapping::open(&name, false)?;
         let mut gop = Gop::new(0)?;
         let h = Header::new(Kind::Video, 17, 0);
         assert!(gop.push(
@@ -273,11 +312,60 @@ mod tests {
             ]
         )?);
         assert!(publisher.publish(h, Geometry::default(), Some(&gop))?);
-        assert!(inspect(&name)?.contains("display=17"));
+        assert!(inspect(&publisher.name)?.contains("display=17"));
+        Ok(publisher)
+    }
+
+    #[test]
+    fn publisher_exit_invalidates_reader_held_view() -> Result<()> {
+        let publisher = ready_publisher()?;
+        let name = publisher.name.clone();
+        let reader = Mapping::open(&name, false)?;
         drop(publisher);
+        {
+            let _lock = reader.acquire(1000)?.expect("reader lock");
+            // SAFETY: the 64-byte header is inside the locked view.
+            let meta = unsafe { std::slice::from_raw_parts(reader.view.Value.cast::<u8>(), 64) };
+            assert_eq!(meta, &[0; 64]);
+        }
+        assert!(!active(&name)?);
         assert_eq!(inspect(&name).unwrap_err().to_string(), "GOP not ready");
         drop(reader);
         assert!(Mapping::open(&name, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn held_mutex_cannot_hide_retirement_or_block_shutdown() -> Result<()> {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let publisher = ready_publisher()?;
+        let name = publisher.name.clone();
+        // Retain both objects so an unsignaled event cannot look retired
+        // merely because the publisher closed its last handle.
+        let _reader = Mapping::open(&name, false)?;
+        let _watch = retirement_event(&name)?.expect("event exists");
+        let (locked, ready) = mpsc::channel();
+        let (release, until) = mpsc::channel();
+        let other = name.clone();
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let reader = Mapping::open(&other, false)?;
+            let _lock = reader.acquire(2000)?.expect("lock held");
+            ensure!(active(&other)?);
+            locked.send(())?;
+            until.recv_timeout(Duration::from_secs(5))?;
+            ensure!(!active(&other)?, "stale GOP accepted under a busy mutex");
+            Ok(())
+        });
+        ready.recv_timeout(Duration::from_secs(3))?;
+        let t = Instant::now();
+        drop(publisher);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        release.send(())?;
+        worker.join().unwrap()?;
+        assert_eq!(inspect(&name).unwrap_err().to_string(), "GOP not ready");
         Ok(())
     }
 }
