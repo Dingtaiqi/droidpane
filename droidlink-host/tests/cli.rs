@@ -15,7 +15,12 @@ fn mock_adb_and_python_ipc() {
 
 #[test]
 fn cli_self_test() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_droidlink"))
+    // Cross-built test binaries may be run next to the CLI after export.
+    let built = std::path::PathBuf::from(env!("CARGO_BIN_EXE_droidlink"));
+    let local = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("droidlink{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(if built.is_file() { built } else { local })
         .args(["self-test", "4"])
         .output()
         .unwrap();

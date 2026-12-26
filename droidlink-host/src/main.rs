@@ -168,7 +168,9 @@ impl Options {
                     );
                     last = std::time::Instant::now();
                 }
-                observer(p)?;
+                // Callback and IPC failures are local cancellation, never
+                // evidence that the remote Android transport disconnected.
+                observer(p).map_err(|e| anyhow::anyhow!("progress cancelled: {e:#}"))?;
                 if p.phase == Phase::Transfer {
                     let base = *origin.get_or_insert(p.resumed);
                     if cancel.is_some_and(|n| p.done.saturating_sub(base) >= n) {

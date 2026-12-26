@@ -50,7 +50,16 @@ class DroidLink:
                             raw = line + reply.read()
                             break
                         _, phase, done, total, resumed = line.decode().split()
-                        keep = progress(phase, int(done), int(total), int(resumed))
+                        try:
+                            keep = progress(phase, int(done), int(total), int(resumed))
+                        except BaseException:
+                            # Ask the IPC worker to cancel before propagating the
+                            # original callback exception or keyboard interrupt.
+                            try:
+                                stream.sendall(b"-")
+                            except OSError:
+                                pass
+                            raise
                         stream.sendall(b"-" if keep is False else b"+")
                 status, _, body = raw.decode().partition("\0")
         if status != "OK":

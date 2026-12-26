@@ -357,6 +357,23 @@ def exercise():
     assert extra.count("chmod 400") == 9 and extra.count("rm -f") == 11
     print("Mock ADB offline 200/400/800 ms + launch EOF + late digest + cumulative cancellation PASS")
 
+    with DroidLink(EXE, serial="TEST", display=17) as client:
+        def abort_callback(phase, done, total, resumed):
+            if phase == "Transfer" and done > 0:
+                raise ValueError("observer stopped")
+            return True
+        before = (root / "commands").read_text()
+        try:
+            client.pull("/file", root / "observer", resume=True, progress=abort_callback)
+            raise AssertionError("callback exception swallowed")
+        except ValueError as exc:
+            assert str(exc) == "observer stopped"
+        assert "root=off" in client.doctor()
+        assert (root / ".observer.droidlink.part").read_bytes() == PAYLOAD[:65536]
+        after = (root / "commands").read_text()[len(before):]
+        assert after.count("forward tcp:0") == after.count("forward --remove") == 1
+        print("Python progress exception cancels once, no extra ADB deployments PASS")
+
 
 restarted = False
 with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
