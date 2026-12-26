@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["droidlink-proto", "droidlink-host"]
+
+[workspace.dependencies]
+anyhow = "=1.0.103"
+sha2 = "=0.10.9"
