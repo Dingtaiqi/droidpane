@@ -1,14 +1,11 @@
 //! A session owns exactly one temporary deployment and forward.
 //! Input and file writes are never replayed after a connection failure.
 use crate::adb::Adb;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind};
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpStream,
-    process::{Child, Stdio},
-    sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -27,7 +24,7 @@ struct Deployment {
     adb: Adb,
     jar: String,
     socket: String,
-    child: Option<Child>,
+    agent: Option<TcpStream>,
     forward: Option<String>,
 }
 impl Drop for Deployment {
@@ -35,12 +32,7 @@ impl Drop for Deployment {
         if let Some(ref p) = self.forward {
             let _ = self.adb.run(&["forward", "--remove", p], vec![], 5);
         }
-        if let Some(mut c) = self.child.take() {
-            if c.try_wait().ok().flatten().is_none() {
-                let _ = c.kill();
-            }
-            let _ = c.wait();
-        }
+        drop(self.agent.take());
         let _ = self.adb.run(&["shell", "rm", "-f", &self.jar], vec![], 5);
     }
 }
@@ -48,67 +40,43 @@ impl Deployment {
     fn create(adb: &Adb, external_jar: Option<&str>) -> Result<Self> {
         let socket = unique()?;
         // Pin the selected device across launch, forwarding and cleanup.
-        let serial = adb.text(&["get-serialno"])?;
-        ensure!(
-            !serial.is_empty() && serial != "unknown",
-            "unable to identify selected device"
-        );
-        let adb = Adb {
-            serial: Some(serial),
-        };
+        let adb = adb.pinned()?;
         let d = Self {
             adb,
             jar: format!("/data/local/tmp/{socket}.jar"),
             socket,
-            child: None,
+            agent: None,
             forward: None,
         };
         if let Some(local) = external_jar {
             d.adb.run(&["push", local, &d.jar], vec![], 60)?;
-            d.adb.text(&["shell", "chmod", "400", &d.jar])?;
         } else {
-            let cmd = format!(
-                "umask 077 && set -C && cat > {} && chmod 400 {}",
-                d.jar, d.jar
-            );
-            d.adb.run(&["shell", "-T", &cmd], JAR.to_vec(), 60)?;
+            d.adb.deploy(&d.jar, JAR)?;
         }
+        d.adb.text(&["shell", "chmod", "400", &d.jar])?;
         Ok(d)
     }
     fn launch(mut self) -> Result<Session> {
         let token = random::<32>()?;
-        let class = format!("CLASSPATH={}", self.jar);
-        let child = self
-            .adb
-            .command()
-            .args([
-                "shell",
-                "-T",
-                &class,
-                "app_process",
-                "/",
-                "link.Agent",
-                &self.socket,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        self.child = Some(child);
-        let c = self.child.as_mut().unwrap();
-        c.stdin.as_mut().unwrap().write_all(&token)?;
-        let out = c.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if line.trim() == "READY" {
-                    let _ = tx.send(());
-                } else {
-                    eprintln!("agent: {line}");
-                }
+        let mut agent = self.adb.service(&format!(
+            "exec:CLASSPATH={} app_process / link.Agent {}",
+            self.jar, self.socket
+        ))?;
+        agent.set_read_timeout(Some(Duration::from_secs(12)))?;
+        agent.write_all(&token)?;
+        let mut ready = String::new();
+        let mut out = BufReader::new(&agent);
+        loop {
+            let n = out.read_line(&mut ready)?;
+            ensure!(
+                n > 0 && ready.len() <= 8192,
+                "app_process did not become ready: {ready}"
+            );
+            if ready.lines().last() == Some("READY") {
+                break;
             }
-        });
-        rx.recv_timeout(Duration::from_secs(12))
-            .context("app_process did not become ready")?;
+        }
+        self.agent = Some(agent);
         let port = self
             .adb
             .text(&[

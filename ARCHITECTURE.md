@@ -17,7 +17,7 @@ CLI ─────────────────────────�
 
 ## 会话与身份
 
-普通会话按设备序列号选择 → 部署唯一临时 JAR → app_process → 随机抽象套接字 → 临时转发 → PING/PONG → 一项操作 → 关闭连接并回收转发与临时 JAR。并行进程可分别服务不同屏或数据通道，视频、输入、文件不共用阻塞队列。Windows 直接从 EXE 内存经 adb 标准输入部署，不在宿主解压 JAR。支持显式指定预编译 JAR 用 adb push 部署。断开后视频可重新启动有界次数，操作型命令不自动重放。Android 端只接受 shell 或 adbd 的 UID。单次会话有截止时间。仅 doctor --debug-root 能显式执行固定的额外只读探针。探针不参与一般会话。
+普通会话按设备序列号选择 → 部署唯一临时 JAR → app_process → 随机抽象套接字 → 临时转发 → PING/PONG → 一项操作 → 关闭连接并回收转发与临时 JAR。并行进程可分别服务不同屏或数据通道，视频、输入、文件不共用阻塞队列。Windows 直接从 EXE 内存经本机 ADB server 的 sync: SEND 服务部署，不在宿主解压 JAR。支持显式指定预编译 JAR 用 adb push 部署。断开后视频可重新启动有界次数，操作型命令不自动重放。Android 端只接受 shell 或 adbd 的 UID。单次会话有截止时间。仅 doctor --debug-root 能显式执行固定的额外只读探针。探针不参与一般会话。
 
 ## ABI 与状态机
 
@@ -36,3 +36,5 @@ CT 104 已核验 JDK 21、Android 36/37.0、build-tools 36.0.0/36.1.0、Rust 1.1
 4. 真实设备仅只读探测与 ADB 内存回显。采集、注入、文件、剪贴板、Root 与厂商隐藏 API 兼容性需另行授权后在测试机验证。不得将模拟结果当作真机性能。
 
 Android 实现参考 AOSP [DisplayManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/display/DisplayManager.java) 中指定源屏的镜像接口与 [InputManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/input/InputManager.java) 的同步注入入口。受平台权限与厂商实现限制，拒绝时明确返回错误。
+
+ADB 二进制通道遵循 AOSP [本机 transport 选择](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/dev/services.md)、[sync v1](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/dev/sync.md) 和 [adbd 的 exec 原始管道](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/daemon/services.cpp)。只读回显通过固定命令 head -c N 将输入原样返回。普通部署使用同 adb push 的 SEND/DATA/DONE 协议，长度字段为小端，最大数据块 65536 字节。Agent 在原始通道上获取一次性随机会话令牌，网络帧开始前进行比对。

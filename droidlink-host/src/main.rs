@@ -1,4 +1,5 @@
 mod adb;
+mod bridge;
 mod data;
 mod ipc;
 #[cfg(windows)]
@@ -92,9 +93,9 @@ impl Options {
             }
         }
         c.encode()?;
+        let pinned = self.adb.pinned()?;
         for attempt in 0..=retries {
-            let result = self
-                .session()
+            let result = Session::open(&pinned, self.jar.as_deref())
                 .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us));
             match result {
                 Err(e) if attempt < retries => {

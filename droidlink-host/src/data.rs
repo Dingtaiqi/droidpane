@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use droidlink_proto::{
     Header, Kind, MAX_CLIP,
     touch::Event,
@@ -13,6 +13,9 @@ use std::{
 };
 
 pub fn touch(io: &mut TcpStream, display: u32, events: &[Event]) -> Result<String> {
+    let duration = u64::from(events.last().context("empty gesture")?.ms) + 35000;
+    io.set_read_timeout(Some(std::time::Duration::from_millis(duration)))?;
+    io.set_write_timeout(Some(std::time::Duration::from_millis(duration)))?;
     let mut w = BufWriter::new(&mut *io);
     for (seq, e) in events.iter().enumerate() {
         e.send(&mut w, display, seq as u32)?;

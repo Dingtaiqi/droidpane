@@ -99,9 +99,18 @@ impl Adb {
             .map(|i| (i.wrapping_mul(173) ^ (i >> 11)) as u8)
             .collect::<Vec<_>>();
         let hash = Sha256::digest(&body);
+        let device = self.pinned()?;
+        let mut output = vec![0; n];
         let start = Instant::now();
-        // No device paths, writes, forwarding or code deployment.
-        let output = self.run(&["shell", "-T", "head", "-c", &n.to_string()], body, 90)?;
+        // Raw, non-PTY service. The device echoes exactly n bytes from stdin.
+        let mut rx = device.service(&format!("exec:head -c {n}"))?;
+        let mut tx = rx.try_clone()?;
+        let writer = thread::spawn(move || tx.write_all(&body));
+        let result = rx.read_exact(&mut output);
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("ADB echo writer"))??;
+        result.context("short ADB echo")?;
         let sec = start.elapsed().as_secs_f64();
         ensure!(
             output.len() == n && Sha256::digest(&output) == hash,
