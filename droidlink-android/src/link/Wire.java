@@ -1,0 +1,86 @@
+package link;
+
+import java.io.*;
+import java.security.*;
+
+final class Wire {
+    static final int PING=1,PONG=2,ACK=3,ERROR=4,STREAM=5,VIDEO=6,END=7,TOUCH=8,
+        PUSH=9,PULL=10,BLOCK=11,DIGEST=12,SET_CLIP=13,GET_CLIP=14;
+    static final int CHUNK=256*1024, MAX=8*1024*1024;
+    final DataInputStream in;
+    final DataOutputStream out;
+
+    Wire(InputStream in, OutputStream out) {
+        this.in=new DataInputStream(in);
+        this.out=new DataOutputStream(new BufferedOutputStream(out,65536));
+    }
+    static void check(boolean ok,String message) throws IOException {
+        if (!ok) throw new IOException(message);
+    }
+
+    static class Frame {
+        final int type, display, seq;
+        final long us;
+        final byte[] data;
+        Frame(int t,int d,int s,long u,byte[] b) {type=t;display=d;seq=s;us=u;data=b;}
+        void expect(int t,int d,int s) throws IOException {
+            check(type==t && display==d && seq==s,"unexpected frame");
+        }
+    }
+    Frame read() throws IOException {
+        check(in.readInt()==0x444c4e4b && in.readUnsignedByte()==1,"bad header");
+        int t=in.readUnsignedByte();
+        check(in.readUnsignedShort()==0,"unexpected flags");
+        int d=in.readInt(),s=in.readInt();
+        long u=in.readLong();
+        int n=in.readInt();
+        check(d>=0 && n>=0,"invalid frame");
+        boolean valid;
+        switch(t) {
+            case PING: case ACK: case END: case GET_CLIP: case SET_CLIP: valid=n==0;break;
+            case STREAM: valid=n==24;break;
+            case TOUCH: valid=n>=13 && n<=94 && (n-4)%9==0;break;
+            case PUSH: case PULL: valid=n>=1 && n<=4096;break;
+            case BLOCK: valid=n>=1 && n<=CHUNK;break;
+            case DIGEST: valid=n==32;break;
+            default: valid=false;
+        }
+        check(valid,"unexpected opcode/length");
+        byte[] b=new byte[n];in.readFully(b);
+        return new Frame(t,d,s,u,b);
+    }
+    void send(int t,int flags,int d,int s,long u,byte[] b,int n) throws IOException {
+        check(n>=0 && n<=MAX,"oversize payload");
+        out.writeInt(0x444c4e4b);out.writeByte(1);out.writeByte(t);out.writeShort(flags);
+        out.writeInt(d);out.writeInt(s);out.writeLong(u);out.writeInt(n);
+        out.write(b,0,n);
+        if (t!=BLOCK) out.flush();
+    }
+    void empty(int t,int d,int seq) throws IOException {
+        send(t,0,d,seq,0,new byte[0],0);
+    }
+    void receive(OutputStream dst,long limit) throws Exception {
+        MessageDigest hash=MessageDigest.getInstance("SHA-256");
+        long total=0;
+        for(int seq=0;;seq++){
+            Frame f=read();
+            if(f.type==DIGEST){
+                f.expect(DIGEST,0,seq);
+                check(MessageDigest.isEqual(f.data,hash.digest()),"digest mismatch");
+                dst.flush();return;
+            }
+            f.expect(BLOCK,0,seq);
+            total+=f.data.length;check(total<=limit,"transfer too large");
+            hash.update(f.data);dst.write(f.data);
+        }
+    }
+    void transmit(InputStream src,long limit) throws Exception {
+        MessageDigest hash=MessageDigest.getInstance("SHA-256");
+        byte[] b=new byte[CHUNK];long total=0;int seq=0,n;
+        while((n=src.read(b))!=-1) {
+            total+=n;check(total<=limit,"transfer too large");
+            hash.update(b,0,n);send(BLOCK,0,0,seq++,0,b,n);
+        }
+        send(DIGEST,0,0,seq,0,hash.digest(),32);
+    }
+}
