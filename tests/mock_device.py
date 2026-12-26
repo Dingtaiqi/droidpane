@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import signal
 import socket
 import socketserver
 import struct
@@ -225,6 +226,14 @@ class Smart(socketserver.BaseRequestHandler):
                 assert cmd.startswith(b"exec:CLASSPATH=/data/local/tmp/dl-")
                 assert b"app_process / link.Agent dl-" in cmd
                 token = read(io, 32)
+                if (root / "delay-ready").exists():
+                    (root / "starting").touch()
+                    io.settimeout(4)
+                    try:
+                        assert io.recv(1) == b""
+                    except ConnectionResetError:
+                        pass
+                    return
                 with socket.socket() as forward:
                     forward.bind(("127.0.0.1", 0))
                     forward.listen()
@@ -405,7 +414,7 @@ def exercise():
     def telemetry():
         for line in continuous.stderr:
             reports.append(line)
-            if line.startswith("live ") and "reconnects=1" in line and "frames=1 " in line:
+            if line.startswith("live ") and {"reconnects=1", "frames=1"} <= set(line.split()):
                 live.set()
 
     reader = threading.Thread(target=telemetry, daemon=True)
@@ -430,6 +439,28 @@ def exercise():
     assert calls.count("forward tcp:0") == calls.count("forward --remove") == 2
     assert calls.count("chmod 400") == calls.count("rm -f") == 2
     print("Continuous STREAM, early END, live reconnects=1, IPC exclusion, SIGTERM and 2/2 cleanups PASS")
+
+    base = (root / "commands").read_text()
+    (root / "delay-ready").touch()
+    launching = subprocess.Popen(
+        [EXE, "--serial", "TEST", "--display", "17", "stream"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not (root / "starting").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        launching.send_signal(signal.SIGINT)
+        out, err = launching.communicate(timeout=2)
+        assert launching.returncode == 0 and "stream stopped" in out and "reconnect=" not in err
+    finally:
+        if launching.poll() is None:
+            launching.kill()
+            launching.wait()
+    calls = (root / "commands").read_text()[len(base):]
+    assert "forward" not in calls and calls.count("rm -f") == calls.count("chmod 400") == 1
+    print("SIGINT before READY prevents port creation, cleans single deployment PASS")
 
 
 restarted = False

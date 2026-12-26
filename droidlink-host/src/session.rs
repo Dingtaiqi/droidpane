@@ -4,7 +4,7 @@ use crate::{adb::Adb, control};
 use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{ErrorKind, Read, Write},
     net::TcpStream,
     time::{Duration, Instant},
 };
@@ -95,21 +95,10 @@ impl Deployment {
             "exec:CLASSPATH={} app_process / link.Agent {}",
             self.jar, self.socket
         ))?;
-        agent.set_read_timeout(Some(Duration::from_secs(12)))?;
         agent.write_all(&token)?;
-        let mut ready = String::new();
-        let mut out = BufReader::new(&agent);
-        loop {
-            let n = out.read_line(&mut ready)?;
-            ensure!(
-                n > 0 && ready.len() <= 8192,
-                "app_process did not become ready: {ready}"
-            );
-            if ready.lines().last() == Some("READY") {
-                break;
-            }
-        }
+        wait_ready(&mut agent, Duration::from_secs(12))?;
         self.agent = Some(agent);
+        control::active()?;
         let port = self
             .adb
             .text(&[
@@ -119,6 +108,7 @@ impl Deployment {
             ])?
             .parse::<u16>()?;
         self.forward = Some(format!("tcp:{port}"));
+        control::active()?;
         let mut io =
             TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))?;
         tune(&io)?;
@@ -134,6 +124,55 @@ impl Deployment {
         })
     }
 }
+// Keep launch diagnostics and elapsed startup time bounded even if the
+// peer sends a trickle without a newline. The watcher also uses nonblocking I/O.
+fn wait_ready(agent: &mut TcpStream, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    agent.set_nonblocking(true)?;
+    let mut buf = [0_u8; 8192];
+    let (mut used, mut line) = (0, 0);
+    loop {
+        control::active()?;
+        if start.elapsed() >= timeout {
+            return Err(
+                std::io::Error::new(ErrorKind::TimedOut, "app_process startup timeout").into(),
+            );
+        }
+        ensure!(
+            used < buf.len(),
+            "app_process startup output exceeds 8192 bytes"
+        );
+        match agent.read(&mut buf[used..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!(
+                        "app_process closed before READY: {}",
+                        String::from_utf8_lossy(&buf[..used])
+                    ),
+                )
+                .into());
+            }
+            Ok(n) => {
+                for i in used..used + n {
+                    if buf[i] == b'\n' {
+                        if matches!(&buf[line..i], b"READY" | b"READY\r") {
+                            return control::active();
+                        }
+                        line = i + 1;
+                    }
+                }
+                used += n;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                control::wait(Duration::from_millis(10))?
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 pub fn tune(io: &TcpStream) -> Result<()> {
     io.set_nodelay(true)?;
     io.set_read_timeout(Some(Duration::from_secs(35)))?;
@@ -192,4 +231,58 @@ pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
         "[base]\n{base}\n[debug-root]\n{}",
         report.trim_end()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn pair() -> Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let agent = TcpStream::connect(listener.local_addr()?)?;
+        Ok((agent, listener.accept()?.0))
+    }
+
+    #[test]
+    fn startup_accepts_complete_marker_and_bounds_unterminated_diagnostics() -> Result<()> {
+        let (mut agent, mut peer) = pair()?;
+        peer.write_all(b"not READY\nRE")?;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            peer.write_all(b"ADY\r\n")
+        });
+        wait_ready(&mut agent, Duration::from_secs(2))?;
+        writer.join().unwrap()?;
+
+        let (mut agent, mut peer) = pair()?;
+        peer.write_all(&[b'x'; 8192])?;
+        assert!(
+            wait_ready(&mut agent, Duration::from_secs(2))
+                .unwrap_err()
+                .to_string()
+                .contains("8192")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_partial_ready_and_times_out_on_silence() -> Result<()> {
+        let (mut agent, mut peer) = pair()?;
+        peer.write_all(b"NOT READY\nREA")?;
+        peer.shutdown(std::net::Shutdown::Write)?;
+        let err = wait_ready(&mut agent, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::UnexpectedEof
+        );
+
+        let (mut agent, _peer) = pair()?;
+        let err = wait_ready(&mut agent, Duration::from_millis(25)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::TimedOut
+        );
+        Ok(())
+    }
 }
