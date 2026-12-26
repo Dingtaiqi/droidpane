@@ -1,4 +1,4 @@
-# DroidLink v2
+# droidpane
 
 面向已授权 Android 设备的 Rust 宿主和 shell 身份 DEX Agent。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
