@@ -139,7 +139,9 @@ def respond(sock, launch):
         digest = bytes(32) if data == b"/bad" else hashlib.sha256(payload).digest()
         send(sock, 12, digest, seq=seq)
     elif kind == 5:
-        assert display == 17 and struct.unpack(">6I", data) == (720, 1280, 60, 8000000, 1, 1)
+        config = struct.unpack(">6I", data)
+        continuous = config[4] == 0
+        assert display == 17 and config == (720, 1280, 60, 8000000, int(not continuous), 1)
         if not restarted:
             restarted = True
             return
@@ -151,7 +153,7 @@ def respond(sock, launch):
         ]
         for index,(screen,*event) in enumerate(scene):
             send(sock,16,struct.pack(">6I",*event),display=screen,seq=index)
-        if (root/"freeze").exists():
+        if not continuous and (root/"freeze").exists():
             (root/"capturing").touch()
             try:
                 assert sock.recv(1)==b""
@@ -163,6 +165,18 @@ def respond(sock, launch):
             payload=b"".join(bytes([0,0,0,1,t*2,1,9]) for t in types)
             send(sock,15,struct.pack(">Q",now),17,packet,now)
             send(sock,6,payload,17,packet,now-100,2 if packet==0 else 1)
+        if continuous:
+            once = root / "early-end"
+            if once.exists():
+                # The next heartbeat must report the new connection's counters.
+                time.sleep(1.15)
+                send(sock, 2, display=17, seq=2)
+                try:
+                    assert sock.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+                return
+            once.touch()
         send(sock, 7, display=17, seq=2)
     else:
         raise AssertionError(kind)
@@ -373,6 +387,49 @@ def exercise():
         after = (root / "commands").read_text()[len(before):]
         assert after.count("forward tcp:0") == after.count("forward --remove") == 1
         print("Python progress exception cancels once, no extra ADB deployments PASS")
+        for verb in ("stream", "stream-bench"):
+            try:
+                client.call(verb)
+                raise AssertionError("IPC allowed a capture command")
+            except RuntimeError as exc:
+                assert "unavailable over IPC" in str(exc)
+
+    base = (root / "commands").read_text()
+    continuous = subprocess.Popen(
+        [EXE, "--serial", "TEST", "--display", "17", "stream", "--codec", "hevc", "--retries", "1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    live = threading.Event()
+    reports = []
+
+    def telemetry():
+        for line in continuous.stderr:
+            reports.append(line)
+            if line.startswith("live ") and "reconnects=1" in line and "frames=1 " in line:
+                live.set()
+
+    reader = threading.Thread(target=telemetry, daemon=True)
+    reader.start()
+    try:
+        assert live.wait(8), reports
+        assert continuous.poll() is None
+        continuous.terminate()
+        assert continuous.wait(timeout=5) == 0
+        assert "stream stopped" in continuous.stdout.read()
+        reader.join(timeout=2)
+        assert not reader.is_alive()
+        assert sum("continuous stream ended unexpectedly" in line for line in reports) == 1
+        assert sum("reconnect=" in line for line in reports) == 1
+    finally:
+        if continuous.poll() is None:
+            continuous.kill()
+            continuous.wait()
+        continuous.stdout.close()
+        continuous.stderr.close()
+    calls = (root / "commands").read_text()[len(base):]
+    assert calls.count("forward tcp:0") == calls.count("forward --remove") == 2
+    assert calls.count("chmod 400") == calls.count("rm -f") == 2
+    print("Continuous STREAM, early END, live reconnects=1, IPC exclusion, SIGTERM and 2/2 cleanups PASS")
 
 
 restarted = False

@@ -13,6 +13,7 @@ pub struct Config {
     pub height: u32,
     pub fps: u32,
     pub bps: u32,
+    /// Zero is reserved for the continuous CLI mode.
     pub seconds: u32,
     pub codec: u32,
 }
@@ -37,7 +38,7 @@ impl Config {
                 && (self.width | self.height).is_multiple_of(2)
                 && (1..=240).contains(&self.fps)
                 && (64000..=200000000).contains(&self.bps)
-                && (1..=600).contains(&self.seconds)
+                && self.seconds <= 600
                 && self.codec <= 1,
             "invalid stream config"
         );
@@ -153,6 +154,7 @@ pub fn stream(
     io: &mut TcpStream,
     cfg: Config,
     rtt: u128,
+    reconnects: u8,
     mut sink: impl FnMut(Header, Geometry, Option<&Gop>) -> Result<bool>,
 ) -> Result<Stats> {
     io.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -186,7 +188,10 @@ pub fn stream(
         }
         stats.elapsed = start.elapsed().as_secs_f64();
         if reported.elapsed() >= Duration::from_secs(1) {
-            eprintln!("{}", stats.summary("live", cfg.display, rtt));
+            eprintln!(
+                "{} reconnects={reconnects}",
+                stats.summary("live", cfg.display, rtt)
+            );
             reported = Instant::now();
         }
         match marker.kind {
@@ -209,6 +214,7 @@ pub fn stream(
             }
             Kind::End => {
                 marker.expect(Kind::End, cfg.display, stats.packets)?;
+                ensure!(cfg.seconds != 0, "continuous stream ended unexpectedly");
                 break;
             }
             _ => marker.expect(Kind::Stamp, cfg.display, stats.packets)?,
@@ -254,7 +260,7 @@ pub fn stream(
     ensure!(stats.published > 0, "no complete decodable GOP published");
     Ok(stats)
 }
-pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128) -> Result<String> {
+pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Result<String> {
     #[cfg(windows)]
     let mut publisher = crate::mapping::Publisher::new(cfg.display, cfg.codec)?;
     #[cfg(windows)]
@@ -262,7 +268,7 @@ pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128) -> Result<String> {
         println!("mapping={}", publisher.name);
         io::stdout().flush()?;
     }
-    let stats = stream(io, cfg, rtt, |_h, _mode, _gop| {
+    let stats = stream(io, cfg, rtt, reconnects, |_h, _mode, _gop| {
         #[cfg(windows)]
         return publisher.publish(_h, _mode, _gop);
         #[cfg(not(windows))]
@@ -331,7 +337,7 @@ mod recovery_tests {
         });
         let mut valid = false;
         let mut attempts = 0;
-        let stats = stream(&mut io, Config::default(), 0, |h, _mode, gop| {
+        let stats = stream(&mut io, Config::default(), 0, 0, |h, _mode, gop| {
             if h.kind == Kind::Display && h.seq == 1 {
                 attempts += 1;
                 if skip_reset && attempts == 1 {

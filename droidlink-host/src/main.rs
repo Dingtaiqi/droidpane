@@ -32,8 +32,10 @@ Agent (temporary shell JAR, no root)
   push LOCAL REMOTE | pull REMOTE LOCAL    new files only
      [--resume] [--progress] [--cancel-after BYTES]   Ctrl+C cancels
   clip-set TEXT | clip-get
-  stream-bench [--seconds N] [--width PX] [--height PX]
-               [--fps N] [--bitrate BPS] [--codec h264|hevc] [--retries N]
+  stream [options]                   continuous until Ctrl+C
+  stream-bench [--seconds N] [options]   1..600 seconds, default 5
+     options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
+              [--codec h264|hevc] [--retries N]
   ipc                               local Python client endpoint
 Privileged opt-in
   doctor --debug-root                additional fixed read-only diagnostics via su";
@@ -67,11 +69,14 @@ impl Options {
     fn gesture(&self, events: Vec<touch::Event>) -> Result<String> {
         data::touch(&mut self.session()?.io, self.display, &events)
     }
-    fn stream(&self, params: &[&str]) -> Result<String> {
+    fn stream_options(&self, params: &[&str], continuous: bool) -> Result<(video::Config, u8)> {
         let mut c = video::Config {
             display: self.display,
             ..video::Config::default()
         };
+        if continuous {
+            c.seconds = 0;
+        }
         let mut retries = 4u8;
         ensure!(
             params.len().is_multiple_of(2),
@@ -83,7 +88,11 @@ impl Options {
                 "--width" => c.width = v.parse()?,
                 "--height" => c.height = v.parse()?,
                 "--fps" => c.fps = v.parse()?,
-                "--seconds" => c.seconds = v.parse()?,
+                "--seconds" => {
+                    ensure!(!continuous, "use stream-bench for a timed capture");
+                    c.seconds = v.parse()?;
+                    ensure!(c.seconds > 0, "stream-bench requires 1..600 seconds");
+                }
                 "--bitrate" => c.bps = v.parse()?,
                 "--codec" => {
                     c.codec = match v {
@@ -100,11 +109,15 @@ impl Options {
             }
         }
         c.encode()?;
+        Ok((c, retries))
+    }
+    fn stream(&self, params: &[&str], continuous: bool) -> Result<String> {
+        let (c, retries) = self.stream_options(params, continuous)?;
         let pinned = self.adb.pinned()?;
         for attempt in 0..=retries {
             control::active()?;
             let result = Session::open(&pinned, self.jar.as_deref())
-                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us));
+                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt));
             match result {
                 Err(e) if attempt < retries && !control::cancelled() => {
                     let delay = control::backoff(attempt);
@@ -260,7 +273,11 @@ impl Options {
             ["push" | "pull", ..] => self.transfer(args, |_| Ok(())),
             ["clip-set", text] => data::set_clip(&mut self.session()?.io, text),
             ["clip-get"] => data::get_clip(&mut self.session()?.io),
-            ["stream-bench", params @ ..] => self.stream(params),
+            ["stream-bench", params @ ..] => self.stream(params, false),
+            ["stream", params @ ..] => match self.stream(params, true) {
+                Err(_) if control::cancelled() => Ok("stream stopped".to_owned()),
+                result => result,
+            },
             _ => bail!("{USAGE}"),
         }
     }
@@ -296,4 +313,36 @@ fn main() -> Result<()> {
         println!("{result}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_is_explicit_and_timed_capture_stays_bounded() -> Result<()> {
+        let options = Options {
+            display: 17,
+            ..Options::default()
+        };
+        let (endless, retries) =
+            options.stream_options(&["--codec", "hevc", "--retries", "9"], true)?;
+        assert_eq!((endless.display, endless.codec, retries), (17, 1, 9));
+        assert_eq!(&endless.encode()?[16..20], &[0; 4]);
+        let (timed, retries) = options.stream_options(&[], false)?;
+        assert_eq!((timed.seconds, retries), (5, 4));
+        assert_eq!(
+            options
+                .stream_options(&["--seconds", "600"], false)?
+                .0
+                .seconds,
+            600
+        );
+        for bad in ["0", "601", "-1"] {
+            assert!(options.stream_options(&["--seconds", bad], false).is_err());
+        }
+        assert!(options.stream_options(&["--seconds", "30"], true).is_err());
+        assert!(options.stream_options(&["--retries", "11"], true).is_err());
+        Ok(())
+    }
 }

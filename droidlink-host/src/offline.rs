@@ -170,7 +170,7 @@ pub fn run(frames: u32, stress: bool) -> Result<String> {
     let mut publisher = crate::mapping::Publisher::new(cfg.display, cfg.codec)?;
     #[cfg(windows)]
     let mut slow = None;
-    let stats = video::stream(&mut io, cfg, rtt, |h, _mode, gop| {
+    let stats = video::stream(&mut io, cfg, rtt, 0, |h, _mode, gop| {
         if let Some(g) = gop {
             let first = (h.seq - 1) / 60 * 60 + 1;
             ensure!(

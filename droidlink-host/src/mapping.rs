@@ -198,6 +198,16 @@ impl Publisher {
         Ok(true)
     }
 }
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        // A separate reader may keep the old mapping alive across reconnects.
+        // Do not leave a valid-looking snapshot when we can retire it safely.
+        if let Ok(Some(_guard)) = self.mapping.acquire(100) {
+            // SAFETY: the writable view spans SIZE and the mutex is still held.
+            unsafe { ptr::write_bytes(self.mapping.view.Value.cast::<u8>(), 0, 64) }
+        }
+    }
+}
 pub fn inspect(name: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     let map = Mapping::open(name, false)?;
@@ -242,4 +252,32 @@ pub fn hold(name: &str) -> Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use droidlink_proto::Kind;
+
+    #[test]
+    fn publisher_exit_invalidates_reader_held_view() -> Result<()> {
+        let mut publisher = Publisher::new(17, 0)?;
+        let name = publisher.name.clone();
+        let reader = Mapping::open(&name, false)?;
+        let mut gop = Gop::new(0)?;
+        let h = Header::new(Kind::Video, 17, 0);
+        assert!(gop.push(
+            h,
+            &[
+                0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 9
+            ]
+        )?);
+        assert!(publisher.publish(h, Geometry::default(), Some(&gop))?);
+        assert!(inspect(&name)?.contains("display=17"));
+        drop(publisher);
+        assert_eq!(inspect(&name).unwrap_err().to_string(), "GOP not ready");
+        drop(reader);
+        assert!(Mapping::open(&name, false).is_err());
+        Ok(())
+    }
 }
