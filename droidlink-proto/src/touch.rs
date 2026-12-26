@@ -92,7 +92,7 @@ impl Event {
             "invalid touch body"
         );
         let mut points = vec![];
-        for c in b[4..].chunks_exact(9) {
+        for c in b[4..].as_chunks::<9>().0 {
             points.push(Point {
                 id: c[0],
                 x: u32::from_be_bytes(c[1..5].try_into()?),
