@@ -1,6 +1,6 @@
-# DroidLink
+# DroidLink v2
 
-面向已授权 Android 设备的 Rust 宿主和 shell 身份 DEX Agent。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开最新一帧。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+面向已授权 Android 设备的 Rust 宿主和 shell 身份 DEX Agent。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 构建和离线复验
 
@@ -10,13 +10,16 @@ CT 104 的工作目录为 `/root/work/pve-projects/droidlink-rs`。使用上级�
 
 ```bash
 ../serial ./droidlink-android/build.sh
-cargo fmt --all -- --check
+../serial cargo fmt --all -- --check
 ../serial cargo test --offline --locked --workspace
 ../serial cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 ../serial cargo clippy --offline --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 ../serial cargo build --release --offline --locked --workspace
 ../serial cargo build --release --offline --locked --target x86_64-pc-windows-gnu
+../serial bash conformance/run.sh
+../serial cargo build --offline --locked --release --target x86_64-pc-windows-gnu --example codec-check
 ../serial target/release/droidlink self-test 1024
+../serial target/release/droidlink self-test --stress 16384
 ```
 
 Windows 仅需 `target/x86_64-pc-windows-gnu/release/droidlink.exe`。不需要将 JAR、源码或缓存拷到 Windows。CLI 使用 `PATH` 中的 adb，或将 `ADB` 环境变量设置为本机 adb 可执行文件全路径。支持本机默认 5037、`ANDROID_ADB_SERVER_PORT` 或 `ADB_SERVER_SOCKET=tcp:127.0.0.1:PORT`。
@@ -26,12 +29,16 @@ Windows 仅需 `target/x86_64-pc-windows-gnu/release/droidlink.exe`。不需要�
 ```text
 droidlink --help
 droidlink self-test 1024
+droidlink self-test --stress 16384
 droidlink displays
 droidlink doctor
+droidlink doctor --stress
 droidlink adb-bench 8
 ```
 
-`self-test` 完全离线。后面三项只读，不部署 JAR，不调用 su。多设备时在命令前加 `--serial SERIAL`。回显测试通过本机 ADB 服务将 N MiB（1 至 64）从内存送到设备端的 `head -c N_BYTES`，并行读回并比较 SHA-256。计时包含连接与设备命令启动，哈希在计时外计算。有效载荷速率按 N/耗时计算，双向总量计两遍，MB 为十进制。
+`self-test` 完全离线。普通模式接受 1 至 16384 帧，压力模式接受 128 至 16384 帧，默认 4096 帧。Windows 压力模式的独立读者在第 2 至 9、56 至 67 帧持锁，分别验证同一 GOP 内补齐与跨 IDR 重建。Linux 模拟相同的跳过区间。
+
+`displays`、`doctor` 和 `adb-bench` 只读，不部署 JAR，不调用 su。`doctor --stress` 将设备固定后执行基础诊断、显示枚举和三次 8 MiB 内存回显。多设备时在命令前加 `--serial SERIAL`。回显测试通过本机 ADB 服务将 N MiB（1 至 64）从内存送到设备端的 `head -c N_BYTES`，并行读回并比较 SHA-256。计时包含连接与设备命令启动，哈希在计时外计算。有效载荷速率按 N/耗时计算，双向总量计两遍，MB 为十进制。
 
 以下操作会临时部署 JAR，部分会改变设备或宿主状态，只能在获准的测试机执行。默认使用 ADB sync 在内存中完成上传。另可用 `--jar FILE` 选择受信任的本地 JAR 并通过 adb push 部署。每次只使用单个随机文件、单个随机抽象套接字以及动态端口转发。主机以 RAII 尽力清理。突然断电、物理拔线或强制结束程序可能令设备端残留 `/data/local/tmp/dl-<随机值>.jar` 或转发，恢复后应按本会话文件名及端口检查，避免影响其他会话。
 
@@ -42,34 +49,49 @@ droidlink --display 7 touch 300 400
 droidlink swipe 500 900 500 200 350
 droidlink pinch 500 600 70 230 300
 droidlink multi_touch 300 200 300 150 250 400 300 450 250 300 500 300 600
-droidlink push local.bin /sdcard/Download/new.bin
-droidlink pull /sdcard/Download/new.bin fresh-copy.bin
+droidlink push local.bin /sdcard/Download/new.bin --resume --progress
+droidlink pull /sdcard/Download/new.bin fresh-copy.bin --resume --progress
 droidlink clip-set "Hello"
 droidlink clip-get
 ```
 
 * 显示编号应取自 displays。坐标是目标屏当前逻辑像素，不会随编码分辨率自动映射。多指每四个数字为一条轨迹的起止坐标，最多十指，共同持续 2 至 60000 ms。端点之间约每 8 ms 一次 MOVE。非常短的物理位移仍受 Android 应用触控阈值约束。
-* 每个视频会话选择已有的源屏。独立启动多个进程可并行采集，无需共享文件或输入通道。断线可重建会话和映射，允许重试 0 至 3 次。输入及文件操作不会自动重放。遇到错误应核对设备端实际状态再决定是否重试。
+* 每个视频会话选择已有的源屏。独立启动多个进程可并行采集，无需共享文件或输入通道。断线可重建会话和映射并重新计时，允许重试 0 至 10 次，默认 4 次。退避依次为 200、400、800、1600、3200 ms，之后上限 5 秒。同一序列号上 `pull --resume` 可在传输断开后重试 3 次。输入、上传和剪贴板操作均不自动重放。遇到错误应核对设备端实际状态再决定是否重试。
 * 接收端完成 SHA-256 校验才发布文件，拒绝覆盖已有文件。宿主使用同目录硬链接发布，目标文件系统需支持硬链接。Android 依赖 shell 文件权限。剪贴板仅传输 UTF-8 文本，上限 256 KiB，受 Android 系统策略约束。不要在命令行中放敏感内容。
 * 仅显式 `droidlink doctor --debug-root` 触发单独的特权探针，在基础检查前即固定设备序列号，断开时不会自动切换设备。基础检查与额外探针分段显示。探针通过设备已有的 su 命令确认实际 UID 为 0，并要求 display 和 input 两组过滤结果均非空，任一失败或超时均报错。普通会话和 IPC 均无此功能。
 * DEX 的最低 API 为 29。镜像、输入和剪贴板依赖 Android 非公开接口与 shell 权限，目标是支持相应 API 的较新版本。低版本或 OEM 限制下会返回错误。镜像需要支持给定几何尺寸与帧率的硬件编码器。受保护内容可能空白。这里没有视频解码或 GUI。
 
+## 流式文件
+
+文件以最多 256 KiB 一块传输。`--resume` 在目标同一目录保留 `.目标名.droidlink.part`，中断后重复原命令即可续传。双方重新读完现有前缀，按字节偏移核对 SHA-256，允许非整块偏移。前缀不符时停止，保留原部分文件。整文件摘要通过后才发布。上传最后的确认若在断线时丢失，应先检查远端目标是否已经生成。默认不保留未完成的临时文件。
+
+`--progress` 输出校验和传输两个阶段的字节进度。`Ctrl+C` 请求关闭连接，`--cancel-after N` 可在本次新增字节达到阈值后的块边界模拟中断。文件数据和前缀校验没有总时限，网络静默且未返回断连时可用 Ctrl+C 退出。CLI 的 payload_MBps 只计本轮新增字节，耗时包含前缀校验。
+
+## 视频和实时统计
+
+每 250 ms 左右轮询显示列表，输出 added、removed、resized、rotated 事件。目标移除时等待原 ID 重新出现，其他屏变化不重启当前编码器。分辨率或旋转变化后按当前屏比例重新选择编码尺寸，宽高参数是可随方向交换的边界，实际尺寸对齐到偶数。屏幕切换会重置缓冲并等待新的参数集与 IDR。硬件编码器还须支持所选尺寸。
+
+实时行约每秒输出一次，FPS 与 MBps 从本次流启动累计，分位数基于最近 4096 个可用样本。encode 是源帧 PTS 到编码输出出队的估计，transport 是发送至接收完整访问单元，buffer 是宿主收到单元到完成 GOP 处理及发布，end_to_end 截止到宿主发布，未计外部解码和显示。模拟流的 encode 仅是构造测试数据的耗时。每次连接另发五次校时 PING，选最小 RTT 的中点估计宿主与 Android 单调时钟之差。uncertainty_est_us 包含半个校准 RTT、2 微秒舍入和假设 200 ppm 的相对漂移，实际网络不对称和休眠可能超出该估计。负值在容差内按 0 计，不合理 PTS 单独计入 invalid_clock_samples，缺失样本显示 n/a。
+
 ## 共享内存
 
-Windows `stream-bench` 会在 stdout 先输出 `mapping=Local\DroidLink-...`。用另一进程执行 `droidlink frame-info NAME` 可在会话期间抽查元数据和负载 SHA-256。外部程序使用 OpenFileMappingW 和 MapViewOfFile 只读映射 64 + 8388608 字节，OpenMutexW 打开名称附加 `-Mutex` 的同步对象。只有在 WaitForSingleObject 返回 WAIT_OBJECT_0 时才读取，持锁期间可直接消费字节，结束后 ReleaseMutex。锁废弃或映射重建时必须重新打开。
+Windows `stream-bench` 会在 stdout 先输出 `mapping=Local\DroidLink-...`。用另一进程执行 `droidlink frame-info NAME` 可在会话期间抽查元数据和负载 SHA-256。外部程序使用 OpenFileMappingW 和 MapViewOfFile 只读映射 64 + 33554432 字节，OpenMutexW 打开名称附加 `-Mutex` 的同步对象。只有在 WaitForSingleObject 返回 WAIT_OBJECT_0 时才读取，持锁期间可直接消费字节，结束后 ReleaseMutex。锁废弃或映射重建时必须重新打开。
 
 | 小端偏移 | 字段 |
 | --- | --- |
 | 0 | 4 字节 DLFB |
-| 4, 8, 12 | u32 版本 1、display_id、seq |
+| 4, 8, 12 | u32 版本 2、display_id、最新 seq |
 | 16, 20 | u32 flags、payload_len |
 | 24, 28 | u32 宽、高 |
 | 32 | u64 编码器时间戳，微秒 |
 | 40 | u32 codec，0 为 H.264，1 为 HEVC |
-| 44..64 | 保留 |
+| 44, 48 | u32 首个 IDR 的 seq、开头参数集总字节数 |
+| 52, 56, 60 | u32 旋转四分之一圈数、源逻辑宽高 |
 | 64 | 长度为 payload_len 的码流 |
 
-flags 的低两位分别表示关键帧和编解码配置。发布器持锁复制一次，外部读取可零拷贝。单槽只保留最近的访问单元，互斥等待超过 2 ms 会跳过该次发布并计入 shm_skipped。慢读者可能错过配置、关键帧或其他帧，不能以这个单槽作为无损录制队列。
+flags 的低两位为最新访问单元的关键帧和配置标志。缓冲器检查实际 NAL 单元，H.264 需要 SPS/PPS 和 IDR 类型 5，HEVC 需要 VPS/SPS/PPS 和 IDR 类型 19 或 20。只支持按访问单元分帧的 Annex-B 或四字节长度前缀。共享内存内容统一为 Annex-B。容量 32 MiB，超限后不再追加依赖帧，直到下个 IDR。参数集按常见单编码配置处理，不支持任意多路参数集切换或跨包拼装 NAL。
+
+互斥等待超过 2 ms 时仅跳过这一次发布，计入 shm_skipped。宿主仍缓存所有依赖帧，下次成功加锁时补齐同一 GOP 的全部欠缺字节，或替换为新 GOP。dropped_waiting_idr 记录缺失配置或等待可解码 IDR 时被抑制的帧。读取端每次都能从有效快照开头独立解码。若保留解码状态，仅当映射、首序号及配置保持一致时才可从上次观察到的字节长度继续追加。换代、重新连接或无法确认连续性时丢弃解码状态并从快照开头重放，魔数无效时等待下一次发布。该机制允许跳过旧 GOP，不适合作无损归档。
 
 ## Python 与协议
 
@@ -81,7 +103,15 @@ from droidlink import DroidLink
 with DroidLink("./target/release/droidlink", display=0) as host:
     print(host.doctor())
     print(host.displays())
+    # 获准传输时取消或继续。回调明确返回 False 表示取消。
+    def progress(phase, done, total, resumed):
+        print(phase, done, total, resumed)
+        return True
+
+    # host.pull("/sdcard/Download/demo.bin", "demo.bin", resume=True, progress=progress)
 ```
+
+带进度回调的文件请求改用双向 IPC，在请求前加 ASCII @ 和大端 u32 长度。每块由服务端发送 PROGRESS 行，客户端 30 秒内回复 + 继续或 - 取消。传输期间不会强制使用 Python 默认 120 秒的单次调用超时。
 
 网络帧头见架构文档。下表中所有多字节数值均为大端。每条新数据流从 seq 0 开始，视频和文件结束帧的序号为下一序号。
 
@@ -95,9 +125,16 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 9 PUSH, 10 PULL | UTF-8 绝对路径 |
 | 11 BLOCK, 12 DIGEST | 最多 256 KiB 数据块、32 字节 SHA-256 |
 | 13 SET_CLIP, 14 GET_CLIP | 空，随后使用 BLOCK/DIGEST |
+| 15 STAMP | 与后续 VIDEO 同序号，载荷为 u64 出队时间，头内 pts_us 为发送时间 |
+| 16 DISPLAY | 六个 u32，事件码 1 新增、2 移除、3 改尺寸、4 旋转，源宽高、旋转、编码宽高，事件独立编号 |
+| 17 FILE_PUT, 18 FILE_GET | u8 是否续传、u64 上传总长或下载偏移、UTF-8 绝对路径 |
+| 19 PREFIX | u64 上传偏移或下载总长、32 字节前缀摘要 |
+| 20 PROCEED | 空，前缀一致后允许发送 BLOCK，结束时 DIGEST 覆盖整个文件 |
 
-## 验收边界
+## 验收范围
 
-Rust 测试包含协议黄金字节、分片读取、坏长度、状态机、插值、块损坏、参数边界、TCP 回环，以及在 Linux 上由模拟 ADB 服务驱动的 Python IPC 、11 次普通会话清理、重连、拒绝覆盖和拒绝损坏文件。JVM 测试覆盖 Java 帧编码、文件摘要、触控状态以及用模拟命令验证探针实际 UID、空结果和管道错误。模拟 ADB 另验证默认设备变更、原设备断开、无效探针报告及失败清理。构建脚本用 dexdump 检查入口类。
-
-修订前基线（`dce10f2`）的 Windows `self-test 1024` 实测 1024 个模拟视频帧及 1 个配置包，共 67,174,400 字节。单次样本为 1,988.385 MB/s，PING 往返 132 µs，映射跳过 0 次，独立读取进程 SHA 校验通过。TCP 文件回显为 333.994 MB/s。模拟负载没有编码成本。真实设备的只读显示枚举与诊断通过，8 MiB ADB 回显耗时 1.111968 秒，有效载荷 7.544 MB/s，双向合计 15.088 MB/s。真实设备没有部署 Agent，实际硬编、触控注入、文件、剪贴板和提权探针均未实测。
+* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、20 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。Linux 模拟 ADB 还检查主动断开、Python 回调取消、SIGTERM 期间的转发清理和设备热插拔。
+* `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
+* Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
+* GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。
+* 真机只做只读枚举、基础诊断和内存回显。实际硬件编码、注入、动态显示、设备文件、剪贴板和提权探针仍需在获准的测试设备验证。
