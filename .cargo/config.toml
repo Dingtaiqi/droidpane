@@ -3,3 +3,7 @@ jobs = 2
 
 [net]
 offline = true
+
+# Keep the COFF timestamp stable across relinks on this GNU target.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--no-insert-timestamp"]
