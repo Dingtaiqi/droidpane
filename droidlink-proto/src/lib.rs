@@ -1,4 +1,5 @@
 //! DroidLink wire v1. All integers use network byte order.
+pub mod gop;
 pub mod touch;
 pub mod transfer;
 use anyhow::{Result, bail, ensure};
