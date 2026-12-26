@@ -1,6 +1,8 @@
 mod adb;
 mod bridge;
+mod control;
 mod data;
+mod interrupt;
 mod ipc;
 #[cfg(windows)]
 mod mapping;
@@ -65,7 +67,7 @@ impl Options {
             display: self.display,
             ..video::Config::default()
         };
-        let mut retries = 1u8;
+        let mut retries = 4u8;
         ensure!(
             params.len().is_multiple_of(2),
             "missing stream option value"
@@ -87,7 +89,7 @@ impl Options {
                 }
                 "--retries" => {
                     retries = v.parse()?;
-                    ensure!(retries <= 3, "maximum retries is 3");
+                    ensure!(retries <= 10, "maximum retries is 10");
                 }
                 k => bail!("unknown option {k}"),
             }
@@ -95,14 +97,20 @@ impl Options {
         c.encode()?;
         let pinned = self.adb.pinned()?;
         for attempt in 0..=retries {
+            control::active()?;
             let result = Session::open(&pinned, self.jar.as_deref())
                 .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us));
             match result {
-                Err(e) if attempt < retries => {
-                    eprintln!("stream failed: {e:#}, reconnecting");
-                    std::thread::sleep(std::time::Duration::from_millis(400));
+                Err(e) if attempt < retries && !control::cancelled() => {
+                    let delay = control::backoff(attempt);
+                    eprintln!(
+                        "stream disconnected: {e:#}, reconnect={} delay_ms={}",
+                        attempt + 1,
+                        delay.as_millis()
+                    );
+                    control::wait(delay)?;
                 }
-                result => return result,
+                result => return result.map(|s| format!("{s} reconnects={attempt}")),
             }
         }
         unreachable!()
@@ -156,6 +164,14 @@ impl Options {
     }
 }
 fn main() -> Result<()> {
+    if let Err(e) = interrupt::install() {
+        #[cfg(windows)]
+        if e.raw_os_error() != Some(6) {
+            return Err(e.into());
+        }
+        #[cfg(not(windows))]
+        return Err(e.into());
+    }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (opts, cmd) = Options::parse(&args).context("global options")?;
     let result = opts.execute(&cmd)?;

@@ -36,7 +36,11 @@ elif args[:3] == ["shell", "rm", "-f"]:
     assert args[-1].startswith("/data/local/tmp/dl-")
 elif args[:2] == ["forward", "tcp:0"]:
     assert args[2].startswith("localabstract:dl-")
-    print((root / "port").read_text())
+    port=(root / "port").read_text()
+    (root / "binding").write_text("TEST tcp:"+port+" "+args[2])
+    print(port)
+elif args == ["forward", "--list"]:
+    print((root / "binding").read_text())
 elif args[:2] == ["forward", "--remove"]:
     assert args[-1].startswith("tcp:")
 elif args[0] == "push":

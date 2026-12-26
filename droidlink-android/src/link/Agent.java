@@ -21,18 +21,28 @@ public final class Agent {
             default: throw new IOException("unknown request");
         }
     }
+    // A disconnected device cannot be reached by the host cleanup handler.
+    // Only remove our own expected, randomly named deployment.
+    private static void cleanup(String socket) {
+        String path="/data/local/tmp/"+socket+".jar";
+        if(path.equals(System.getenv("CLASSPATH")))new File(path).delete();
+    }
     public static void main(String[] args) throws Exception {
         if(args.length==1 && args[0].equals("--debug-root")){
             DebugRoot.probe();return;
         }
         check(args.length==1 && args[0].matches("dl-[0-9a-f]{32}"),"invalid socket name");
+        Runtime.getRuntime().addShutdownHook(new Thread(()->cleanup(args[0])));
+        try {run(args);} finally {cleanup(args[0]);}
+    }
+    private static void run(String[] args) throws Exception {
         if(Looper.getMainLooper()==null) Looper.prepareMainLooper();
         byte[] secret=new byte[32];
-        new DataInputStream(System.in).readFully(secret);
         Thread watchdog=new Thread(()->{
             try {Thread.sleep(15000);System.exit(2);}catch(InterruptedException ignored){}
         });
         watchdog.setDaemon(true);watchdog.start();
+        new DataInputStream(System.in).readFully(secret);
         try(LocalServerSocket server=new LocalServerSocket(args[0])){
             System.out.println("READY");System.out.flush();
             try(LocalSocket socket=server.accept()){

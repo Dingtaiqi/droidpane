@@ -41,8 +41,18 @@ pub fn run(opts: &Options) -> Result<String> {
     let key = session::unique()?;
     println!("READY {} {key}", sock.local_addr()?.port());
     io::stdout().flush()?;
-    for stream in sock.incoming() {
-        match request(stream?, &key, opts) {
+    sock.set_nonblocking(true)?;
+    while !crate::control::cancelled() {
+        let (stream, _) = match sock.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        stream.set_nonblocking(false)?;
+        match request(stream, &key, opts) {
             Ok(true) => return Ok(String::new()),
             Ok(false) => (),
             Err(e) => eprintln!("IPC: {e}"),

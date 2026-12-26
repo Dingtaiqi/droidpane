@@ -1,6 +1,6 @@
 //! A session owns exactly one temporary deployment and forward.
 //! Input and file writes are never replayed after a connection failure.
-use crate::adb::Adb;
+use crate::{adb::Adb, control};
 use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind};
 use std::{
@@ -29,15 +29,48 @@ struct Deployment {
 }
 impl Drop for Deployment {
     fn drop(&mut self) {
-        if let Some(ref p) = self.forward {
-            let _ = self.adb.run(&["forward", "--remove", p], vec![], 5);
+        if let Some(agent) = self.agent.take() {
+            let _ = agent.shutdown(std::net::Shutdown::Both);
         }
-        drop(self.agent.take());
-        let _ = self.adb.run(&["shell", "rm", "-f", &self.jar], vec![], 5);
+        if let Some(ref p) = self.forward {
+            let name = format!("localabstract:{}", self.socket);
+            let mut removed = false;
+            for _ in 0..2 {
+                // Only remove this session's binding, never a recycled port.
+                let entries = match self.adb.run(&["forward", "--list"], vec![], 3) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let owned = String::from_utf8_lossy(&entries).lines().any(|row| {
+                    let mut fields = row.split_whitespace();
+                    fields.next() == self.adb.serial.as_deref()
+                        && fields.next() == Some(p.as_str())
+                        && fields.next() == Some(name.as_str())
+                });
+                if !owned || self.adb.run(&["forward", "--remove", p], vec![], 3).is_ok() {
+                    removed = true;
+                    break;
+                }
+            }
+            if !removed {
+                eprintln!("cleanup pending: verify {p} {name}");
+            }
+        }
+        for _ in 0..2 {
+            if self
+                .adb
+                .run(&["shell", "rm", "-f", &self.jar], vec![], 3)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        eprintln!("cleanup pending: verify {}", self.jar);
     }
 }
 impl Deployment {
     fn create(adb: Adb, external_jar: Option<&str>) -> Result<Self> {
+        control::active()?;
         let socket = unique()?;
         ensure!(adb.serial.is_some(), "deployment requires a pinned device");
         let d = Self {
@@ -56,6 +89,7 @@ impl Deployment {
         Ok(d)
     }
     fn launch(mut self) -> Result<Session> {
+        control::active()?;
         let token = random::<32>()?;
         let mut agent = self.adb.service(&format!(
             "exec:CLASSPATH={} app_process / link.Agent {}",
@@ -89,8 +123,11 @@ impl Deployment {
             TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))?;
         tune(&io)?;
         io.write_all(&token)?;
+        let watcher = control::Watcher::new(&io, self.agent.as_ref().unwrap())?;
+        control::active()?;
         let rtt_us = ping(&mut io)?;
         Ok(Session {
+            _watcher: watcher,
             io,
             rtt_us,
             _deployment: self,
@@ -112,6 +149,7 @@ pub fn ping(io: &mut TcpStream) -> Result<u128> {
 
 pub struct Session {
     // Close TCP before dropping the agent/forward owner.
+    _watcher: control::Watcher,
     pub io: TcpStream,
     pub rtt_us: u128,
     _deployment: Deployment,
