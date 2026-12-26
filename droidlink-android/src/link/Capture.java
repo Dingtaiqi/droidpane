@@ -14,37 +14,35 @@ final class Capture {
             seconds=b.getInt(),codec=b.getInt();
         check(width>=64 && width<=8192 && height>=64 && height<=8192 &&
             (width|height)%2==0 && fps>=1 && fps<=240 && bps>=64000 &&
-            bps<=200000000 && seconds>=1 && seconds<=600 && (codec==0||codec==1),"invalid stream config");
+            bps<=200000000 && (codec==0||codec==1),"invalid stream config");
         Capture c=new Capture();
         c.screens=new Screens(request.display,width,height);
-        long until=SystemClock.elapsedRealtime()+1000L*seconds;
-        c.poll(w,request.display);
-        while(SystemClock.elapsedRealtime()<until){
+        c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime);
+        c.poll(w);
+        while(c.video.running()){
             Screens.Mode mode=c.screens.source();
             if(mode==null){
                 SystemClock.sleep(250);
-                c.poll(w,request.display);
+                c.poll(w);
                 continue;
             }
             int[] size=mode.encoded(width,height);
-            c.capture(w,request.display,size[0],size[1],fps,bps,until,codec);
+            c.capture(w,request.display,size[0],size[1],fps,bps,codec);
         }
-        w.empty(END,request.display,c.seq);
+        c.video.end();
     }
 
     private Screens screens;
-    private int seq;
-    private long lastPoll, lastMessage;
+    private VideoOutput video;
+    private long lastPoll;
 
-    private boolean poll(Wire w,int display) throws Exception {
+    private boolean poll(Wire w) throws Exception {
         lastPoll=SystemClock.elapsedRealtime();
-        if(lastPoll-lastMessage>=1000){
-            w.empty(PONG,display,seq);lastMessage=lastPoll;
-        }
+        video.heartbeat();
         return screens.update(w,Screens.snapshot());
     }
 
-    private void capture(Wire w,int display,int width,int height,int fps,int bps,long until,int codec) throws Exception {
+    private void capture(Wire w,int display,int width,int height,int fps,int bps,int codec) throws Exception {
         String mime=codec==0?MediaFormat.MIMETYPE_VIDEO_AVC:MediaFormat.MIMETYPE_VIDEO_HEVC;
         MediaFormat fmt=MediaFormat.createVideoFormat(mime,width,height);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
@@ -76,27 +74,21 @@ final class Capture {
             check(mirror!=null,"mirror unavailable");
             encoder.start();
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
-            byte[] bytes=new byte[65536];
-            while(SystemClock.elapsedRealtime()<until){
-                if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w,display)) return;
+            while(video.running()){
+                if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w)) return;
                 int idx=encoder.dequeueOutputBuffer(info,50000);
                 long encodedUs=System.nanoTime()/1000;
+                if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                    MediaFormat output=encoder.getOutputFormat();
+                    video.format(encodedUs,output.getByteBuffer("csd-0"),output.getByteBuffer("csd-1"),
+                            codec==1?output.getByteBuffer("csd-2"):null);
+                    continue;
+                }
                 if(idx<0) continue;
                 try{
                     if(info.size==0) continue;
-                    check(info.size>0 && info.size<=MAX,"video frame too large");
-                    if(bytes.length<info.size)bytes=new byte[info.size];
-                    ByteBuffer data=encoder.getOutputBuffer(idx);
-                    // The Android boot class path exposes the Buffer-returning
-                    // methods, unlike javac's covariant ByteBuffer overloads.
-                    java.nio.Buffer bounds=data;
-                    bounds.limit(info.offset+info.size);
-                    bounds.position(info.offset);
-                    data.get(bytes,0,info.size);
-                    lastMessage=SystemClock.elapsedRealtime();
-                    byte[] stamp=ByteBuffer.allocate(8).putLong(encodedUs).array();
-                    w.send(STAMP,0,display,seq,System.nanoTime()/1000,stamp,8);
-                    w.send(VIDEO,info.flags&3,display,seq++,info.presentationTimeUs,bytes,info.size);
+                    video.buffer(encoder.getOutputBuffer(idx),info.offset,info.size,info.flags,
+                            info.presentationTimeUs,encodedUs);
                 } finally {encoder.releaseOutputBuffer(idx,false);}
             }
         } finally {

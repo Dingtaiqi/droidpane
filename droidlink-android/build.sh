@@ -14,6 +14,7 @@ javac -encoding UTF-8 --release 11 -cp "$PLATFORM" -d "$BUILD/classes" droidlink
 javac -encoding UTF-8 --release 11 -cp "$BUILD/classes" -d "$OUT/test" droidlink-android/test/link/*.java
 java -cp "$BUILD/classes:$OUT/test" link.Check
 java -cp "$BUILD/classes:$OUT/test" link.ScreenProbe
+java -cp "$BUILD/classes:$OUT/test" link.VideoProbe
 jar --create --date=2024-01-01T00:00:00Z --file "$BUILD/classes.jar" -C "$BUILD/classes" .
 "$TOOLS/d8" --min-api 29 --lib "$PLATFORM" --output "$BUILD/dex" "$BUILD/classes.jar"
 "$TOOLS/dexdump" -d "$BUILD/dex/classes.dex" > "$BUILD/inspect.txt"
@@ -24,6 +25,13 @@ fi
 grep -q 'Ljava/nio/Buffer;.position:(I)Ljava/nio/Buffer;' "$BUILD/inspect.txt"
 grep -q 'Ljava/nio/Buffer;.limit:(I)Ljava/nio/Buffer;' "$BUILD/inspect.txt"
 echo 'DEX Buffer position and limit descriptors PASS'
+grep -Fq 'Landroid/media/MediaCodec;.getOutputFormat:()Landroid/media/MediaFormat;' "$BUILD/inspect.txt"
+grep -Fq 'Landroid/media/MediaFormat;.getByteBuffer:(Ljava/lang/String;)Ljava/nio/ByteBuffer;' "$BUILD/inspect.txt"
+grep -Fq 'Llink/VideoOutput;.format:(J[Ljava/nio/ByteBuffer;)V' "$BUILD/inspect.txt"
+for key in csd-0 csd-1 csd-2; do
+  grep -Fq "\"$key\"" "$BUILD/inspect.txt"
+done
+echo 'DEX MediaCodec output format and CSD forwarding PASS'
 grep -q 'Llink/Agent;' "$BUILD/inspect.txt"
 jar --create --date=2024-01-01T00:00:00Z --file "$OUT/droidlink-agent.jar" -C "$BUILD/dex" classes.dex
 cp "$BUILD/dex/classes.dex" "$OUT/classes.dex"
