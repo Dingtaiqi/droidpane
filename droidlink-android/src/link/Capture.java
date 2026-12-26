@@ -87,7 +87,11 @@ final class Capture {
                     check(info.size>0 && info.size<=MAX,"video frame too large");
                     if(bytes.length<info.size)bytes=new byte[info.size];
                     ByteBuffer data=encoder.getOutputBuffer(idx);
-                    data.position(info.offset);data.limit(info.offset+info.size);
+                    // The Android boot class path exposes the Buffer-returning
+                    // methods, unlike javac's covariant ByteBuffer overloads.
+                    java.nio.Buffer bounds=data;
+                    bounds.limit(info.offset+info.size);
+                    bounds.position(info.offset);
                     data.get(bytes,0,info.size);
                     lastMessage=SystemClock.elapsedRealtime();
                     byte[] stamp=ByteBuffer.allocate(8).putLong(encodedUs).array();

@@ -13,9 +13,17 @@ mkdir "$BUILD/classes" "$BUILD/dex"
 javac -encoding UTF-8 --release 11 -cp "$PLATFORM" -d "$BUILD/classes" droidlink-android/src/link/*.java
 javac -encoding UTF-8 --release 11 -cp "$BUILD/classes" -d "$OUT/test" droidlink-android/test/link/*.java
 java -cp "$BUILD/classes:$OUT/test" link.Check
-jar --create --file "$BUILD/classes.jar" -C "$BUILD/classes" .
+java -cp "$BUILD/classes:$OUT/test" link.ScreenProbe
+jar --create --date=2024-01-01T00:00:00Z --file "$BUILD/classes.jar" -C "$BUILD/classes" .
 "$TOOLS/d8" --min-api 29 --lib "$PLATFORM" --output "$BUILD/dex" "$BUILD/classes.jar"
-"$TOOLS/dexdump" "$BUILD/dex/classes.dex" > "$BUILD/inspect.txt"
+"$TOOLS/dexdump" -d "$BUILD/dex/classes.dex" > "$BUILD/inspect.txt"
+if grep -Eq 'Ljava/nio/ByteBuffer;\.(position|limit):\(I\)Ljava/nio/ByteBuffer;' "$BUILD/inspect.txt"; then
+  echo 'JDK-only ByteBuffer descriptors found in agent DEX' >&2
+  exit 1
+fi
+grep -q 'Ljava/nio/Buffer;.position:(I)Ljava/nio/Buffer;' "$BUILD/inspect.txt"
+grep -q 'Ljava/nio/Buffer;.limit:(I)Ljava/nio/Buffer;' "$BUILD/inspect.txt"
+echo 'DEX Buffer position and limit descriptors PASS'
 grep -q 'Llink/Agent;' "$BUILD/inspect.txt"
 jar --create --date=2024-01-01T00:00:00Z --file "$OUT/droidlink-agent.jar" -C "$BUILD/dex" classes.dex
 cp "$BUILD/dex/classes.dex" "$OUT/classes.dex"

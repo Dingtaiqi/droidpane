@@ -10,7 +10,9 @@ import static link.Wire.*;
 final class Screens {
     static final class Mode {
         final int width,height,rotation;
-        Mode(int w,int h,int r){width=w;height=h;rotation=r;}
+        final String identity;
+        Mode(int w,int h,int r){this(w,h,r,null);}
+        Mode(int w,int h,int r,String id){width=w;height=h;rotation=r;identity=id;}
         int[] encoded(int w,int h){
             // Requested pixel bounds follow source orientation, aligned to 2.
             if((width>height)!=(w>h)){int t=w;w=h;h=t;}
@@ -24,11 +26,20 @@ final class Screens {
     Screens(int id,int w,int h){target=id;boundW=w;boundH=h;}
     Mode source(){return modes.get(target);}
 
+    static int[] activeIds(Object manager) throws ReflectiveOperationException {
+        Class<?> cls=manager.getClass();
+        try {
+            return (int[])cls.getMethod("getDisplayIds").invoke(manager);
+        } catch(NoSuchMethodException unavailable) {
+            return (int[])cls.getMethod("getDisplayIds",boolean.class).invoke(manager,false);
+        }
+    }
+
     static Map<Integer,Mode> snapshot() throws Exception {
         Class<?> cls=Class.forName("android.hardware.display.DisplayManagerGlobal");
         Object manager=cls.getMethod("getInstance").invoke(null);
         Method info=cls.getMethod("getDisplayInfo",int.class);
-        int[] ids=(int[])cls.getMethod("getDisplayIds").invoke(manager);
+        int[] ids=activeIds(manager);
         Map<Integer,Mode> result=new TreeMap<>();
         for(int id:ids){
             Object d=info.invoke(manager,id);
@@ -36,7 +47,14 @@ final class Screens {
             Class<?> c=d.getClass();
             if("DroidLink".equals(c.getField("name").get(d)))continue;
             int w=c.getField("logicalWidth").getInt(d),h=c.getField("logicalHeight").getInt(d);
-            if(w>0 && h>0)result.put(id,new Mode(w,h,c.getField("rotation").getInt(d)));
+            String identity=null;
+            try {
+                Object value=c.getField("uniqueId").get(d);
+                if(value instanceof String)identity=(String)value;
+            } catch(NoSuchFieldException unavailable) {
+                // Geometry still provides transitions on older display APIs.
+            }
+            if(w>0 && h>0)result.put(id,new Mode(w,h,c.getField("rotation").getInt(d),identity));
         }
         return result;
     }
@@ -45,6 +63,14 @@ final class Screens {
         boolean restart=false;
         for(int id:ids){
             Mode a=modes.get(id),b=now.get(id);
+            // IDs can be recycled between two snapshots. Invalidate the old
+            // decoder generation even if geometry and orientation are equal.
+            if(a!=null && b!=null && a.identity!=null && b.identity!=null
+                    && !a.identity.equals(b.identity)){
+                wire.send(DISPLAY,0,id,eventSeq++,System.nanoTime()/1000,
+                        ByteBuffer.allocate(24).putInt(2).array(),24);
+                a=null;
+            }
             int code;
             if(a==null)code=1;
             else if(b==null)code=2;
