@@ -18,6 +18,28 @@ public final class Check {
     public static void main(String[] args) throws Exception {
         if(args.length>0){
             Wire w=new Wire(System.in,System.out);
+            if(args[0].equals("files")){
+                try{FilesV2.run(w,w.read());}
+                catch(Exception e){
+                    byte[] msg=e.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    w.send(ERROR,0,0,0,0,msg,msg.length);
+                }
+                return;
+            }
+            if(args[0].equals("reject")){
+                try{w.read();throw new AssertionError("malformed frame accepted");}
+                catch(IOException expected){return;}
+            }
+            if(args[0].equals("wire")){
+                for(int kind:new int[]{PING,ACK,END,GET_CLIP,SET_CLIP,STREAM,TOUCH,PUSH,PULL,FILE_GET,FILE_PUT,PROCEED,BLOCK,DIGEST}){
+                    w.read().expect(kind,7,99);w.empty(ACK,7,99);
+                }
+                for(int[] pair:new int[][]{{PONG,0},{DISPLAY,24},{STAMP,8},{VIDEO,17},{PREFIX,40}}){
+                    w.send(pair[0],0,7,99,123,new byte[pair[1]],pair[1]);
+                }
+                w.send(ERROR,0,0,0,0,"diagnostic".getBytes(java.nio.charset.StandardCharsets.UTF_8),10);
+                return;
+            }
             Gesture g=new Gesture();
             Frame f;
             int seq=0;

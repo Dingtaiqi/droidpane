@@ -53,7 +53,7 @@ fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
                 )?;
                 let mut reply = [0];
                 conn.read_exact(&mut reply)?;
-                ensure!(reply == [b'+'], "cancelled by IPC client");
+                ensure!(reply[0] == b'+', "cancelled by IPC client");
                 Ok(())
             })
         } else {

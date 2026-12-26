@@ -5,3 +5,4 @@ cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2
 test -f target/android/classes.jar || bash droidlink-android/build.sh
 cargo run --offline --locked --example jvm_interop -p droidlink-proto
+cargo run --offline --locked --release --example files_interop -p droidlink-proto
