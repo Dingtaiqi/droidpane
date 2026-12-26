@@ -43,6 +43,7 @@ droidlink adb-bench 8
 以下操作会临时部署 JAR，部分会改变设备或宿主状态，只能在获准的测试机执行。默认使用 ADB sync 在内存中完成上传。另可用 `--jar FILE` 选择受信任的本地 JAR 并通过 adb push 部署。每次只使用单个随机文件、单个随机抽象套接字以及动态端口转发。主机以 RAII 尽力清理。突然断电、物理拔线或强制结束程序可能令设备端残留 `/data/local/tmp/dl-<随机值>.jar` 或转发，恢复后应按本会话文件名及端口检查，避免影响其他会话。
 
 ```text
+droidlink --display 0 stream --codec h264 --retries 4
 droidlink --display 0 stream-bench --seconds 10 --width 720 --height 1280 --fps 60 --bitrate 8000000 --codec h264 --retries 1
 droidlink --display 7 stream-bench --seconds 10 --codec hevc
 droidlink --display 7 touch 300 400
@@ -69,13 +70,17 @@ droidlink clip-get
 
 ## 视频和实时统计
 
+`stream` 连续采集到用户中止或重试耗尽。`Ctrl+C` 触发协作退出和本次会话清理。`stream-bench` 每轮默认采集 5 秒，可通过 `--seconds` 指定 1 至 600 秒。两种命令共享编码参数，均只在 CLI 可用。`reconnects` 是本次命令已尝试的累计重连次数，包含设备暂时离线时失败的尝试。重连会重置本轮帧率、时延、缓冲和映射。连续模式提前收到 END 时也会按重连策略处理。
+
 每 250 ms 左右轮询显示列表，输出 added、removed、resized、rotated 事件。目标移除时等待原 ID 重新出现，其他屏变化不重启当前编码器。分辨率或旋转变化后按当前屏比例重新选择编码尺寸，宽高参数是可随方向交换的边界，实际尺寸对齐到偶数。屏幕切换会重置缓冲并等待新的参数集与 IDR。硬件编码器还须支持所选尺寸。
 
 实时行约每秒输出一次，FPS 与 MBps 从本次流启动累计，分位数基于最近 4096 个可用样本。encode 是源帧 PTS 到编码输出出队的估计，transport 是发送至接收完整访问单元，buffer 是宿主收到单元到完成 GOP 处理及发布，end_to_end 截止到宿主发布，未计外部解码和显示。模拟流的 encode 仅是构造测试数据的耗时。每次连接另发五次校时 PING，选最小 RTT 的中点估计宿主与 Android 单调时钟之差。uncertainty_est_us 包含半个校准 RTT、2 微秒舍入和假设 200 ppm 的相对漂移，实际网络不对称和休眠可能超出该估计。负值在容差内按 0 计，不合理 PTS 单独计入 invalid_clock_samples，缺失样本显示 n/a。
 
 ## 共享内存
 
-Windows `stream-bench` 会在 stdout 先输出 `mapping=Local\DroidLink-...`。用另一进程执行 `droidlink frame-info NAME` 可在会话期间抽查元数据和负载 SHA-256。外部程序使用 OpenFileMappingW 和 MapViewOfFile 只读映射 64 + 33554432 字节，OpenMutexW 打开名称附加 `-Mutex` 的同步对象。只有在 WaitForSingleObject 返回 WAIT_OBJECT_0 时才读取，持锁期间可直接消费字节，结束后 ReleaseMutex。锁废弃或映射重建时必须重新打开。
+Windows `stream` 和 `stream-bench` 会在每次建立会话时向 stdout 输出 `mapping=Local\DroidLink-...`。用另一进程执行 `droidlink frame-info NAME` 可在会话期间抽查元数据和负载 SHA-256。外部程序使用 OpenFileMappingW 和 MapViewOfFile 只读映射 64 + 33554432 字节，OpenMutexW 打开名称附加 `-Mutex` 的同步对象。只有在 WaitForSingleObject 返回 WAIT_OBJECT_0 时才读取，持锁期间可直接消费字节，结束后 ReleaseMutex。锁废弃或映射重建时必须重新打开。
+
+读者持有数据互斥锁后，按次用 OpenEventW 和 SYNCHRONIZE 权限打开同名加 `-Retired` 的手动复位事件。只有 WaitForSingleObject 零等待返回 WAIT_TIMEOUT、映射头有效且来源仍是当前会话时才可消费。每次检查后立即关闭事件句柄。事件不存在、已触发、检查失败或发布进程已退出时应停止读取并丢弃旧解码状态。宿主正常退出时先发出失效信号，再用最多 100 ms 尝试清空头部。若读者长期持锁，旧字节可能仍在，不能仅凭魔数判定发布者存活。进程突遭强杀时无法保证发出失效信号，读者应同时观察发布进程退出和新的映射名。
 
 | 小端偏移 | 字段 |
 | --- | --- |
@@ -88,6 +93,8 @@ Windows `stream-bench` 会在 stdout 先输出 `mapping=Local\DroidLink-...`。�
 | 44, 48 | u32 首个 IDR 的 seq、开头参数集总字节数 |
 | 52, 56, 60 | u32 旋转四分之一圈数、源逻辑宽高 |
 | 64 | 长度为 payload_len 的码流 |
+
+Android 在 MediaCodec 输出格式变化时读取当前缓冲区可读范围内的 `csd-0`、`csd-1` 及 HEVC 的 `csd-2`，单次合计上限 1 MiB。编码器另外发出的普通配置包、图像包及混合包仍按原顺序发送。Rust 以 NAL 内容判断边界，首个 IDR 前出现重复的相同配置子集时保留已收齐的配置。参数发生冲突或开始新的配置序列时，重新收齐所需参数后才允许发布 IDR。只发送变化部分且不再补齐其他参数的编码器可能持续等待。
 
 flags 的低两位为最新访问单元的关键帧和配置标志。缓冲器检查实际 NAL 单元，H.264 需要 SPS/PPS 和 IDR 类型 5，HEVC 需要 VPS/SPS/PPS 和 IDR 类型 19 或 20。只支持按访问单元分帧的 Annex-B 或四字节长度前缀。共享内存内容统一为 Annex-B。容量 32 MiB，超限后不再追加依赖帧，直到下个 IDR。参数集按常见单编码配置处理，不支持任意多路参数集切换或跨包拼装 NAL。
 
@@ -119,7 +126,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | --- | --- |
 | 1 PING, 2 PONG, 3 ACK, 7 END | 空 |
 | 4 ERROR | UTF-8 错误，最多 4096 字节 |
-| 5 STREAM | 六个 u32，宽、高、fps、bps、秒数、codec |
+| 5 STREAM | 六个 u32，宽、高、fps、bps、秒数、codec。秒数为 0 表示连续采集，1 至 600 表示定时采集 |
 | 6 VIDEO | 编码帧或配置，最多 8 MiB |
 | 8 TOUCH | u8 action、action_index、pointer_count、保留 0，然后逐指 u8 id、u32 x、u32 y。pts_us 为相对 DOWN 的微秒数 |
 | 9 PUSH, 10 PULL | UTF-8 绝对路径 |
@@ -133,7 +140,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 ## 验收范围
 
-* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、20 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。Linux 模拟 ADB 还检查主动断开、Python 回调取消、SIGTERM 期间的转发清理和设备热插拔。
+* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、20 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
 * `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
 * Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
 * GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。
