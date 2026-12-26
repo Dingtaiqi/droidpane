@@ -2,6 +2,9 @@
 resolver = "3"
 members = ["droidlink-proto", "droidlink-host"]
 
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
 [workspace.dependencies]
 anyhow = "=1.0.103"
 sha2 = "=0.10.9"
