@@ -19,7 +19,7 @@ final class Input {
         inject=c.getMethod("injectInputEvent",InputEvent.class,int.class);
         target=InputEvent.class.getMethod("setDisplayId",int.class);
     }
-    private void dispatch(Gesture g,int display) throws Exception {
+    private void dispatch(Gesture g,int display,boolean paced) throws Exception {
         int n=g.ids.length;
         MotionEvent.PointerProperties[] ps=new MotionEvent.PointerProperties[n];
         MotionEvent.PointerCoords[] cs=new MotionEvent.PointerCoords[n];
@@ -30,11 +30,17 @@ final class Input {
             cs[i].x=g.x[i];cs[i].y=g.y[i];cs[i].size=1;
             cs[i].pressure=((g.action==1||g.action==6) && g.index==i)?0:1;
         }
-        if(g.action==MotionEvent.ACTION_DOWN) down=SystemClock.uptimeMillis();
-        long wait=down+g.ms-SystemClock.uptimeMillis();
-        if(wait>0) SystemClock.sleep(wait);
+        long now=SystemClock.uptimeMillis();
+        if(g.action==MotionEvent.ACTION_DOWN) down=now;
+        if(paced){
+            long wait=down+g.ms-now;
+            if(wait>0){
+                SystemClock.sleep(wait);
+                now=SystemClock.uptimeMillis();
+            }
+        }
         int action=g.action | (g.index<<MotionEvent.ACTION_POINTER_INDEX_SHIFT);
-        MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,n,ps,cs,
+        MotionEvent event=MotionEvent.obtain(down,now,action,n,ps,cs,
             0,0,1,1,0,0,InputDevice.SOURCE_TOUCHSCREEN,0);
         try {
             target.invoke(event,display);
@@ -50,12 +56,41 @@ final class Input {
             do {
                 frame.expect(TOUCH,display,seq++);
                 g.update(frame);
-                dispatch(g,display);
+                dispatch(g,display,true);
                 if(g.active.isEmpty()) break;
                 frame=wire.read();
             } while(seq<8000);
             check(g.active.isEmpty(),"incomplete gesture");
             wire.empty(ACK,display,0);
+        } finally {
+            if(last!=null){
+                try {last.setAction(MotionEvent.ACTION_CANCEL);inject.invoke(manager,last,0);}
+                finally {last.recycle();last=null;}
+            }
+        }
+    }
+    void runLive(Wire wire, Frame start) throws Exception {
+        Gesture g=new Gesture();
+        int display=start.display,seq=0;
+        wire.empty(ACK,display,0);
+        try {
+            while(true){
+                Frame frame;
+                try { frame=wire.read(); }
+                catch(java.io.EOFException eof) { break; }
+                if(frame.type==PING){
+                    wire.send(PONG,0,0,frame.seq,System.nanoTime()/1000,new byte[0],0);
+                    continue;
+                }
+                if(frame.type==END) break;
+                frame.expect(TOUCH,display,seq++);
+                g.update(frame);
+                dispatch(g,display,false);
+                if(g.active.isEmpty()){
+                    seq=0;
+                    wire.empty(ACK,display,0);
+                }
+            }
         } finally {
             if(last!=null){
                 try {last.setAction(MotionEvent.ACTION_CANCEL);inject.invoke(manager,last,0);}

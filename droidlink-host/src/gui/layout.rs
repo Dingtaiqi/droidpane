@@ -1,0 +1,343 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+//! Cross-platform viewport geometry, pointer mapping, latest-frame mailbox,
+//! and rolling latency statistics for the native GUI.
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Viewport {
+    /// Letterbox or pillarbox `frame_w x frame_h` inside `client_w x client_h`.
+    pub fn fit(client_w: u32, client_h: u32, frame_w: u32, frame_h: u32) -> Self {
+        if client_w == 0 || client_h == 0 || frame_w == 0 || frame_h == 0 {
+            return Self {
+                x: 0,
+                y: 0,
+                width: client_w,
+                height: client_h,
+            };
+        }
+        let cw = u64::from(client_w);
+        let ch = u64::from(client_h);
+        let fw = u64::from(frame_w);
+        let fh = u64::from(frame_h);
+
+        let (width, height) = if cw * fh >= ch * fw {
+            let w = ((ch * fw) / fh).clamp(1, cw) as u32;
+            (w, client_h)
+        } else {
+            let h = ((cw * fh) / fw).clamp(1, ch) as u32;
+            (client_w, h)
+        };
+        let x = ((client_w - width) / 2) as i32;
+        let y = ((client_h - height) / 2) as i32;
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Map window client coordinates into Android display coordinates.
+    /// Returns `None` if the pointer lies in the letterbox/pillarbox margins.
+    pub fn map_to_device(self, cx: i32, cy: i32, dev_w: u32, dev_h: u32) -> Option<(u32, u32)> {
+        if self.width == 0 || self.height == 0 || dev_w == 0 || dev_h == 0 {
+            return None;
+        }
+        let rx = cx - self.x;
+        let ry = cy - self.y;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return None;
+        }
+        let dx = ((u64::from(rx as u32) * u64::from(dev_w.saturating_sub(1)))
+            / u64::from(self.width.saturating_sub(1).max(1)))
+        .min(u64::from(dev_w - 1)) as u32;
+        let dy = ((u64::from(ry as u32) * u64::from(dev_h.saturating_sub(1)))
+            / u64::from(self.height.saturating_sub(1).max(1)))
+        .min(u64::from(dev_h - 1)) as u32;
+        Some((dx, dy))
+    }
+
+    /// Generate two symmetric pinch points around `(anchor_x, anchor_y)` for
+    /// `Ctrl+Drag` pinch simulation.
+    pub fn pinch_pair(
+        anchor_x: u32,
+        anchor_y: u32,
+        cursor_x: u32,
+        cursor_y: u32,
+        dev_w: u32,
+        dev_h: u32,
+    ) -> [(u32, u32); 2] {
+        let max_x = dev_w.saturating_sub(1) as i64;
+        let max_y = dev_h.saturating_sub(1) as i64;
+        let ax = anchor_x as i64;
+        let ay = anchor_y as i64;
+        let dx = cursor_x as i64 - ax;
+        let dy = cursor_y as i64 - ay;
+        let (ox, oy) = if dx == 0 && dy == 0 {
+            (40.min(max_x / 4), 0)
+        } else {
+            (dx, dy)
+        };
+        let p0 = (
+            (ax + ox).clamp(0, max_x) as u32,
+            (ay + oy).clamp(0, max_y) as u32,
+        );
+        let p1 = (
+            (ax - ox).clamp(0, max_x) as u32,
+            (ay - oy).clamp(0, max_y) as u32,
+        );
+        [p0, p1]
+    }
+}
+
+struct MailboxState<T> {
+    slot: Option<T>,
+    dropped: u64,
+    closed: bool,
+}
+
+/// Single-slot latest-frame mailbox. A producer always overwrites any
+/// unconsumed frame so presentation latency never builds up.
+pub struct FrameMailbox<T> {
+    inner: Arc<(Mutex<MailboxState<T>>, Condvar)>,
+}
+
+impl<T> Clone for FrameMailbox<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Default for FrameMailbox<T> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(MailboxState {
+                    slot: None,
+                    dropped: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+}
+
+impl<T> FrameMailbox<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish(&self, item: T) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return false;
+        }
+        let replaced = guard.slot.replace(item).is_some();
+        if replaced {
+            guard.dropped += 1;
+        }
+        cvar.notify_one();
+        replaced
+    }
+
+    pub fn try_take(&self) -> Option<T> {
+        let (lock, _) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.slot.take()
+    }
+
+    #[allow(dead_code)]
+    pub fn wait_take(&self, timeout: Duration) -> Option<T> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.slot.is_none() && !guard.closed {
+            let (g, _) = cvar
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        guard.slot.take()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).dropped
+    }
+
+    pub fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        cvar.notify_all();
+    }
+}
+
+/// Rolling percentile tracker for decode and GPU presentation timings.
+pub struct PerfHud {
+    decode_us: VecDeque<u64>,
+    present_us: VecDeque<u64>,
+    cap: usize,
+    frames_in_window: u64,
+    total_frames: u64,
+    window_start: Instant,
+    last_fps: f64,
+}
+
+impl PerfHud {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            decode_us: VecDeque::with_capacity(cap),
+            present_us: VecDeque::with_capacity(cap),
+            cap: cap.max(16),
+            frames_in_window: 0,
+            total_frames: 0,
+            window_start: Instant::now(),
+            last_fps: 0.0,
+        }
+    }
+
+    pub fn record(&mut self, decode_us: u64, present_us: u64) {
+        if self.decode_us.len() == self.cap {
+            self.decode_us.pop_front();
+        }
+        if self.present_us.len() == self.cap {
+            self.present_us.pop_front();
+        }
+        self.decode_us.push_back(decode_us);
+        self.present_us.push_back(present_us);
+        self.frames_in_window += 1;
+        self.total_frames += 1;
+        let elapsed = self.window_start.elapsed().as_secs_f64();
+        if elapsed >= 0.5 {
+            self.last_fps = self.frames_in_window as f64 / elapsed;
+            self.frames_in_window = 0;
+            self.window_start = Instant::now();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn fps(&self) -> f64 {
+        self.last_fps
+    }
+
+    #[allow(dead_code)]
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub fn decode_percentile(&self, p: f64) -> u64 {
+        percentile(&self.decode_us, p)
+    }
+
+    pub fn present_percentile(&self, p: f64) -> u64 {
+        percentile(&self.present_us, p)
+    }
+
+    pub fn title_suffix(&self, decoder: &str, renderer: &str, dropped: u64) -> String {
+        format!(
+            "{:.1} FPS | dec {:.2}ms | gpu {:.2}ms | drop {} | {}/{}",
+            self.last_fps,
+            self.decode_percentile(0.50) as f64 / 1000.0,
+            self.present_percentile(0.50) as f64 / 1000.0,
+            dropped,
+            decoder,
+            renderer
+        )
+    }
+}
+
+pub fn percentile(samples: &VecDeque<u64>, p: f64) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<u64> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_letterbox_and_pillarbox() {
+        let vp = Viewport::fit(1920, 1080, 1080, 1920);
+        assert_eq!(vp.height, 1080);
+        assert_eq!(vp.width, 607);
+        assert_eq!(vp.x, (1920 - 607) / 2);
+        assert_eq!(vp.y, 0);
+
+        let vp2 = Viewport::fit(1080, 1920, 1920, 1080);
+        assert_eq!(vp2.width, 1080);
+        assert_eq!(vp2.height, 607);
+        assert_eq!(vp2.x, 0);
+        assert_eq!(vp2.y, (1920 - 607) / 2);
+    }
+
+    #[test]
+    fn map_to_device_rejects_margins_and_hits_corners() {
+        let vp = Viewport {
+            x: 100,
+            y: 50,
+            width: 500,
+            height: 1000,
+        };
+        assert_eq!(vp.map_to_device(99, 50, 720, 1440), None);
+        assert_eq!(vp.map_to_device(100, 49, 720, 1440), None);
+        assert_eq!(vp.map_to_device(600, 50, 720, 1440), None);
+        assert_eq!(vp.map_to_device(100, 50, 720, 1440), Some((0, 0)));
+        assert_eq!(vp.map_to_device(599, 1049, 720, 1440), Some((719, 1439)));
+        let mid = vp.map_to_device(350, 550, 720, 1440).unwrap();
+        assert!((358..=362).contains(&mid.0));
+        assert!((718..=722).contains(&mid.1));
+    }
+
+    #[test]
+    fn pinch_pair_is_symmetric_and_clamped() {
+        let [p0, p1] = Viewport::pinch_pair(500, 500, 600, 450, 1080, 1920);
+        assert_eq!(p0, (600, 450));
+        assert_eq!(p1, (400, 550));
+        let [q0, q1] = Viewport::pinch_pair(10, 10, 50, 50, 100, 100);
+        assert_eq!(q0, (50, 50));
+        assert_eq!(q1, (0, 0));
+    }
+
+    #[test]
+    fn frame_mailbox_overwrites_stale_frames() {
+        let mb = FrameMailbox::new();
+        assert!(!mb.publish(1));
+        assert!(mb.publish(2));
+        assert!(mb.publish(3));
+        assert_eq!(mb.dropped(), 2);
+        assert_eq!(mb.try_take(), Some(3));
+        assert_eq!(mb.try_take(), None);
+        mb.close();
+        assert!(!mb.publish(4));
+    }
+
+    #[test]
+    fn perf_hud_percentiles_track_distribution() {
+        let mut hud = PerfHud::new(100);
+        for i in 1..=100 {
+            hud.record(i * 10, i * 2);
+        }
+        assert_eq!(hud.total_frames(), 100);
+        assert!((490..=520).contains(&hud.decode_percentile(0.50)));
+        assert!((980..=1000).contains(&hud.decode_percentile(0.99)));
+        assert!((98..=104).contains(&hud.present_percentile(0.50)));
+    }
+}

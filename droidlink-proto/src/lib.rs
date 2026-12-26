@@ -36,15 +36,16 @@ pub enum Kind {
     FileGet,
     Prefix,
     Proceed,
+    LiveTouch,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 20] = [
+        const KINDS: [Kind; 21] = [
             Ping, Pong, Ack, Error, Stream, Video, End, Touch, Push, Pull, Block, Digest, SetClip,
-            GetClip, Stamp, Display, FilePut, FileGet, Prefix, Proceed,
+            GetClip, Stamp, Display, FilePut, FileGet, Prefix, Proceed, LiveTouch,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -90,7 +91,7 @@ impl Header {
                 Stamp => n == 8,
                 FilePut | FileGet => (10..=4105).contains(&n),
                 Prefix => n == 40,
-                Proceed => n == 0,
+                Proceed | LiveTouch => n == 0,
             },
             "invalid {:?} length {n}",
             self.kind
@@ -176,6 +177,17 @@ mod tests {
             assert!(Header::receive(&mut &b[..n], &mut vec![]).is_err());
         }
         assert!(h.expect(Kind::Video, 0, 42).is_err());
+        Ok(())
+    }
+    #[test]
+    fn live_touch_opcode_round_trip_and_length_check() -> Result<()> {
+        let h = Header::new(Kind::LiveTouch, 3, 0);
+        let raw = h.encode(0)?;
+        assert_eq!(raw[5], 21);
+        assert_eq!(Header::decode(&raw)?, (h, 0));
+        assert!(h.encode(1).is_err());
+        assert_eq!(Kind::try_from(21)?, Kind::LiveTouch);
+        assert!(Kind::try_from(22).is_err());
         Ok(())
     }
     #[test]

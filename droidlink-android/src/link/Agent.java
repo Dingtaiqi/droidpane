@@ -24,6 +24,10 @@ public final class Agent {
                 // Prefix verification can legitimately be idle for a long time.
                 channel.setSoTimeout(0);FilesV2.run(w,r);break;
             case TOUCH: new Input().run(w,r);break;
+            case LIVE_TOUCH:
+                channel.setSoTimeout(0);
+                new Input().runLive(w,r);
+                break;
             case STREAM: Capture.stream(w,r);break;
             case PUSH: case PULL: case GET_CLIP: case SET_CLIP: Data.run(w,r);break;
             default: throw new IOException("unknown request");

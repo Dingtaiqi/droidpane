@@ -137,6 +137,43 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 17 FILE_PUT, 18 FILE_GET | u8 是否续传、u64 上传总长或下载偏移、UTF-8 绝对路径 |
 | 19 PREFIX | u64 上传偏移或下载总长、32 字节前缀摘要 |
 | 20 PROCEED | 空，前缀一致后允许发送 BLOCK，结束时 DIGEST 覆盖整个文件 |
+| 21 LIVE_TOUCH | 空，开启低延迟持久交互触控会话（`TOUCH` 即时注入，`ACK` 按抬起边界返回，`PING`/`PONG` 保活，`END` 关闭） |
+
+
+## Windows 原生高性能 GUI（`droidpane-gui`）
+
+`droidpane-gui.exe`（亦可经 `droidlink.exe gui [options]` 启动）为纯原生 Win32 + Direct3D 11 桌面端，零 Electron / SDL2 / Qt 依赖，单个 EXE 约 2.2 MB：
+
+* **渲染路径**：`DXGI_SWAP_EFFECT_FLIP_DISCARD` 双缓冲 Flip-Model 交换链 + `FRAME_LATENCY_WAITABLE_OBJECT`（最大排队延迟 1 帧）+ 单遍 GPU `ID3D11VideoProcessor`（NV12 → BGRA 缩放/居中等比留黑，不支持时自动回退至 BGRA 上传）。支持 `--vsync` 开关，关闭时自动探测 `DXGI_PRESENT_ALLOW_TEARING`。
+* **解码后端**（`--decoder auto|mf|ffmpeg`）：默认优先调用 Windows 内置 Media Foundation MFT（`mf-h264` / `mf-hevc`，零外部依赖，开启 `MF_LOW_LATENCY`，EOS 使用 `MFT_MESSAGE_COMMAND_DRAIN` 排空缓冲）；不可用时自动回退低延迟 `ffmpeg` 管道。
+* **极低延迟队列与触控**：单槽最新帧邮箱（`FrameMailbox`）覆盖未消费旧帧避免积压；独立持久 `LIVE_TOUCH`（opcode `21`）会话即时派发点击、拖动、双指捏合与滚轮滑动。
+* **常用命令**：
+
+```powershell
+# 直连已授权 ADB 设备（默认主屏，H.264，自动选择解码器）
+.\droidpane-gui.exe --display 0 --width 720 --height 1280 --fps 60 --codec h264
+
+# 零拷贝只读挂载已有 `droidlink stream` 共享内存映射
+.\droidpane-gui.exe --shm Local\DroidLink-xxxx
+
+# 实时动画 GPU 窗口演示 / 端到端解码与 D3D11 基准测试
+.\droidpane-gui.exe --demo --seconds 2
+.\droidpane-gui.exe --bench-frames 240 --decoder mf --codec h264 --width 1280 --height 720
+```
+
+* **快捷键与操作**：`F11` 全屏切换 · `Ctrl+拖动` 双指捏合缩放 · `鼠标滚轮` 纵向滑动 · `Esc` 退出全屏/关闭窗口。
+
+### Windows 11 实机基准（1280×720，`d3d11-vp` Flip-Model）
+
+| 解码器 | 编码 | 渲染 / 编码帧 | 解码 P50 / P99 | GPU 呈现 P50 / P99 | 总吞吐 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `mf-h264`（零外部依赖） | H.264 | 240 / 240 | 1.85 ms / 3.59 ms | 1.09 ms / 3.03 ms | **299.44 FPS** |
+| `mf-hevc`（零外部依赖） | HEVC | 240 / 240 | 2.32 ms / 14.95 ms | 1.39 ms / 3.49 ms | **225.93 FPS** |
+| `ffmpeg-h264` | H.264 | 210 / 240 | 0.03 ms / 3.79 ms | 1.94 ms / 4.64 ms | **364.74 FPS** |
+| `ffmpeg-hevc` | HEVC | 176 / 240 | 0.04 ms / 12.90 ms | 3.56 ms / 6.88 ms | **202.85 FPS** |
+| `synth-nv12`（`--demo` 720×1280） | NV12 | 640 / 640 | — | 1.59 ms / 4.22 ms | **319.84 FPS** |
+
+> 注：`--bench-frames` 通过本机 `ffmpeg` 自动探测可用编码器生成测试码流；`ffmpeg-*` 管道解码结束时未完全排空尾帧，日常投屏推荐默认的 Media Foundation MFT（`--decoder mf` / `auto`）。
 
 ## 验收范围
 

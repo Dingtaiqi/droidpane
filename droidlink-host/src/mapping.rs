@@ -281,6 +281,69 @@ pub fn inspect(name: &str) -> Result<String> {
     ))
 }
 
+pub struct ShmSnapshot {
+    pub seq: u32,
+    pub first_seq: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: u64,
+    pub codec: u32,
+    pub data: Vec<u8>,
+}
+
+/// Zero-copy read-only view over a publisher's `Local\DroidLink-*` mapping.
+pub struct ShmReader {
+    name: String,
+    map: Mapping,
+}
+
+// SAFETY: ShmReader owns its Win32 handles exclusively and is moved to a
+// single dedicated reader thread.
+unsafe impl Send for ShmReader {}
+
+impl ShmReader {
+    pub fn open(name: &str) -> Result<Self> {
+        let map = Mapping::open(name, false)?;
+        Ok(Self {
+            name: name.to_owned(),
+            map,
+        })
+    }
+
+    pub fn poll_latest(&self, last_seq: Option<u32>) -> Result<Option<ShmSnapshot>> {
+        let Some(_lock) = self.map.acquire(5)? else {
+            return Ok(None);
+        };
+        if !active(&self.name)? {
+            bail!("shared mapping retired");
+        }
+        // SAFETY: mapping spans SIZE and mutex is held for the read copy.
+        let b = unsafe { std::slice::from_raw_parts(self.map.view.Value.cast::<u8>(), SIZE) };
+        let field = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        if &b[..4] != b"DLFB" || field(4) != 2 {
+            return Ok(None);
+        }
+        let seq = field(12);
+        if last_seq == Some(seq) {
+            return Ok(None);
+        }
+        let n = field(20) as usize;
+        if !(1..=CAPACITY).contains(&n) {
+            return Ok(None);
+        }
+        let pts_us = u64::from(field(32)) | (u64::from(field(36)) << 32);
+        Ok(Some(ShmSnapshot {
+            seq,
+            first_seq: field(44),
+            width: field(24),
+            height: field(28),
+            pts_us,
+            codec: field(40),
+            data: b[64..64 + n].to_vec(),
+        }))
+    }
+}
+
 /// Separate process holds a read lock to exercise real backpressure.
 pub fn hold(name: &str) -> Result<String> {
     use std::io::Write;

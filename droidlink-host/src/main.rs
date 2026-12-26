@@ -2,6 +2,7 @@ mod adb;
 mod bridge;
 mod control;
 mod data;
+mod gui;
 mod interrupt;
 mod ipc;
 #[cfg(windows)]
@@ -37,6 +38,7 @@ Agent (temporary shell JAR, no root)
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
               [--codec h264|hevc] [--retries N]
   ipc                               local Python client endpoint
+  gui [options]                     native Windows D3D11 viewer/controller
 Privileged opt-in
   doctor --debug-root                additional fixed read-only diagnostics via su";
 
@@ -230,6 +232,11 @@ impl Options {
             #[cfg(windows)]
             ["frame-info", name] => mapping::inspect(name),
             ["ipc"] => ipc::run(self),
+            ["gui", params @ ..] => {
+                let owned: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
+                gui::run_gui(&owned)?;
+                Ok(String::new())
+            }
             ["displays"] => self.adb.displays(),
             ["doctor"] => self.adb.pinned()?.doctor(),
             ["doctor", "--stress"] => {
