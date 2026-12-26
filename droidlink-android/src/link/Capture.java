@@ -52,6 +52,9 @@ final class Capture {
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
         fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,1000000L/fps);
+        fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD,MediaFormat.COLOR_STANDARD_BT709);
+        fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER,MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+        fmt.setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_LIMITED);
         String name=null;
         for(MediaCodecInfo ci:new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()){
             if(!ci.isEncoder() || !ci.isHardwareAccelerated()) continue;

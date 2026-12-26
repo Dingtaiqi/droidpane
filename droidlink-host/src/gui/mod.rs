@@ -26,7 +26,8 @@ pub use win::run_gui;
 #[cfg(windows)]
 mod win {
     use super::decoder::{
-        Codec, DecodedFrame, DecoderChoice, PixelFormat, create_decoder, generate_demo_nv12,
+        Codec, ColorSpace, DecodedFrame, DecoderChoice, PixelFormat, create_decoder,
+        generate_demo_nv12,
     };
     use super::layout::{FrameMailbox, PerfHud, Viewport, percentile};
     use super::renderer::D3D11Renderer;
@@ -57,8 +58,8 @@ mod win {
         PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
         SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_SIZE, WNDCLASSW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_SIZE, WNDCLASSW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
@@ -566,6 +567,29 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
         }
     }
 
+    fn fit_window_to_frame(hwnd: HWND, frame_w: u32, frame_h: u32) {
+        let (cw, ch) = initial_window_size(frame_w, frame_h);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: cw as i32,
+            bottom: ch as i32,
+        };
+        let style = WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
+        unsafe {
+            let _ = AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE(0));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     fn run_demo(opts: &GuiOpts, seconds: Option<f64>) -> Result<()> {
         let (win_w, win_h) = initial_window_size(opts.width, opts.height);
         let dev_w = Arc::new(AtomicU32::new(opts.width));
@@ -599,6 +623,7 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
                 data: std::mem::take(&mut buf),
                 pts_us: idx * 16_667,
                 decode_us: gen_us,
+                color_space: ColorSpace::for_size(opts.width, opts.height),
             };
             let gpu_us = renderer.present_frame(&frame)?;
             buf = frame.data;
@@ -910,6 +935,7 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
 
         let mut hud = PerfHud::new(240);
         let mut last_title = Instant::now();
+        let mut fitted = false;
         loop {
             let (quit, resize) = pump_messages();
             if quit || control::cancelled() {
@@ -919,6 +945,12 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
                 let _ = renderer.resize(w, h);
             }
             if let Some(frame) = mailbox.try_take() {
+                if !fitted {
+                    let (cw, ch) = initial_window_size(frame.width, frame.height);
+                    fit_window_to_frame(hwnd, frame.width, frame.height);
+                    let _ = renderer.resize(cw, ch);
+                    fitted = true;
+                }
                 let gpu_us = renderer.present_frame(&frame)?;
                 hud.record(frame.decode_us, gpu_us);
                 WINDOW_STATE.with(|c| {
@@ -1076,6 +1108,7 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
 
         let mut hud = PerfHud::new(240);
         let mut last_title = Instant::now();
+        let mut fitted = false;
         loop {
             let (quit, resize) = pump_messages();
             if quit || control::cancelled() {
@@ -1085,6 +1118,12 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
                 let _ = renderer.resize(w, h);
             }
             if let Some(frame) = mailbox.try_take() {
+                if !fitted {
+                    let (cw, ch) = initial_window_size(frame.width, frame.height);
+                    fit_window_to_frame(hwnd, frame.width, frame.height);
+                    let _ = renderer.resize(cw, ch);
+                    fitted = true;
+                }
                 let gpu_us = renderer.present_frame(&frame)?;
                 hud.record(frame.decode_us, gpu_us);
                 WINDOW_STATE.with(|c| {

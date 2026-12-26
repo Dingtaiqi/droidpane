@@ -1,6 +1,6 @@
 //! Direct3D 11 flip-model hardware renderer with a single-pass GPU NV12 -> BGRA
 //! VideoProcessor path and automatic BGRA fallback for adapters without video support.
-use super::decoder::{DecodedFrame, PixelFormat, nv12_to_bgra};
+use super::decoder::{ColorSpace, DecodedFrame, PixelFormat, nv12_to_bgra};
 use super::layout::Viewport;
 use anyhow::{Context, Result};
 use std::mem::ManuallyDrop;
@@ -15,18 +15,20 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL,
-    DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
@@ -50,6 +52,7 @@ struct VideoPath {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    last_color_space: Option<ColorSpace>,
 }
 
 struct BgraPath {
@@ -390,6 +393,44 @@ impl D3D11Renderer {
             right: self.last_viewport.x + self.last_viewport.width as i32,
             bottom: self.last_viewport.y + self.last_viewport.height as i32,
         };
+        if vp.last_color_space != Some(frame.color_space) {
+            unsafe {
+                vp.video_context
+                    .VideoProcessorSetStreamAutoProcessingMode(&vp.processor, 0, false);
+                if let Ok(vc1) = vp.video_context.cast::<ID3D11VideoContext1>() {
+                    let input_cs = match (frame.color_space.bt709, frame.color_space.full_range) {
+                        (true, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                        (true, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                        (false, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+                        (false, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                    };
+                    vc1.VideoProcessorSetStreamColorSpace1(&vp.processor, 0, input_cs);
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        &vp.processor,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                } else {
+                    // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
+                    // bit 0: Usage (0=playback), bit 1: RGB_Range (0=full 0..255),
+                    // bit 2: YCbCr_Matrix (0=BT.601, 1=BT.709),
+                    // bits 4..5: Nominal_Range (1=16..235, 2=0..255).
+                    let in_bits = ((u32::from(frame.color_space.bt709)) << 2)
+                        | (if frame.color_space.full_range {
+                            2u32
+                        } else {
+                            1u32
+                        } << 4);
+                    let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: in_bits };
+                    let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+                    vp.video_context
+                        .VideoProcessorSetStreamColorSpace(&vp.processor, 0, &in_cs);
+                    vp.video_context
+                        .VideoProcessorSetOutputColorSpace(&vp.processor, &out_cs);
+                }
+            }
+            vp.last_color_space = Some(frame.color_space);
+        }
+
         let target_rect = RECT {
             left: 0,
             top: 0,
@@ -527,6 +568,7 @@ impl D3D11Renderer {
             src_h: height,
             dst_w: self.client_w,
             dst_h: self.client_h,
+            last_color_space: None,
         })
     }
 
@@ -571,6 +613,7 @@ impl D3D11Renderer {
                     frame.width,
                     frame.height,
                     frame.stride,
+                    frame.color_space,
                     &mut bp.scratch,
                 );
                 &bp.scratch

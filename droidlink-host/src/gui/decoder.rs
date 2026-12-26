@@ -11,13 +11,15 @@ use std::time::Instant;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL,
-    MFShutdown, MFStartup, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
+    MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -72,6 +74,30 @@ pub enum PixelFormat {
     Bgra,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorSpace {
+    pub bt709: bool,
+    pub full_range: bool,
+}
+
+impl Default for ColorSpace {
+    fn default() -> Self {
+        Self {
+            bt709: true,
+            full_range: false,
+        }
+    }
+}
+
+impl ColorSpace {
+    pub fn for_size(width: u32, height: u32) -> Self {
+        Self {
+            bt709: width >= 1280 || height >= 720,
+            full_range: false,
+        }
+    }
+}
+
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
@@ -81,6 +107,7 @@ pub struct DecodedFrame {
     #[allow(dead_code)]
     pub pts_us: u64,
     pub decode_us: u64,
+    pub color_space: ColorSpace,
 }
 
 pub trait VideoDecoder: Send {
@@ -110,26 +137,40 @@ pub fn create_decoder(
     }
 }
 
-/// Convert tightly packed NV12 (`w*h` Y + `w*h/2` UV) to BGRA32 (BT.601 limited range).
-pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, stride: u32, out: &mut Vec<u8>) {
+/// Convert tightly packed NV12 (`w*h` Y + `w*h/2` UV) to BGRA32 using the frame color space.
+pub fn nv12_to_bgra(
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    cs: ColorSpace,
+    out: &mut Vec<u8>,
+) {
     let w = width as usize;
     let h = height as usize;
     let s = stride as usize;
     let y_plane = &nv12[..s * h];
     let uv_plane = &nv12[s * h..];
     out.resize(w * h * 4, 255);
+    // Fixed-point (<< 8) coefficients for BT.709 / BT.601 in studio or full range.
+    let (y_off, y_mul, rv, gu, gv, bu) = match (cs.bt709, cs.full_range) {
+        (true, false) => (16, 298, 459, -55, -136, 541),
+        (true, true) => (0, 256, 403, -48, -120, 475),
+        (false, false) => (16, 298, 409, -100, -208, 516),
+        (false, true) => (0, 256, 359, -88, -183, 454),
+    };
     for row in 0..h {
         let y_row = &y_plane[row * s..row * s + w];
         let uv_row = &uv_plane[(row / 2) * s..];
         let dst = &mut out[row * w * 4..(row + 1) * w * 4];
         for (col, &y_byte) in y_row.iter().enumerate() {
-            let y = (i32::from(y_byte) - 16).max(0) * 298;
+            let y = (i32::from(y_byte) - y_off).max(0) * y_mul;
             let uv_idx = (col / 2) * 2;
             let u = i32::from(uv_row[uv_idx]) - 128;
             let v = i32::from(uv_row[uv_idx + 1]) - 128;
-            let r = ((y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            let r = ((y + rv * v + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((y + gu * u + gv * v + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((y + bu * u + 128) >> 8).clamp(0, 255) as u8;
             let p = col * 4;
             dst[p] = b;
             dst[p + 1] = g;
@@ -214,6 +255,7 @@ pub struct MfDecoder {
     provides_samples: bool,
     out_buf_size: u32,
     codec: Codec,
+    color_space: ColorSpace,
 }
 
 // SAFETY: MfDecoder owns its COM apartment initialization/MFT exclusively on the
@@ -252,6 +294,7 @@ impl MfDecoder {
             provides_samples: false,
             out_buf_size: width * height * 3 / 2,
             codec,
+            color_space: ColorSpace::for_size(width, height),
         };
         dec.configure_nv12_output()?;
         unsafe {
@@ -307,6 +350,17 @@ impl MfDecoder {
             .map(|s| (s as i32).unsigned_abs())
             .filter(|&s| s >= self.width)
             .unwrap_or(self.width);
+        let bt709 = match unsafe { current.GetUINT32(&MF_MT_YUV_MATRIX) }.ok() {
+            Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => false,
+            Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => true,
+            _ => self.width >= 1280 || self.height >= 720,
+        };
+        let full_range = match unsafe { current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok() {
+            Some(v) if v == MFNominalRange_0_255.0 as u32 => true,
+            Some(v) if v == MFNominalRange_16_235.0 as u32 => false,
+            _ => false,
+        };
+        self.color_space = ColorSpace { bt709, full_range };
         let info = unsafe { self.mft.GetOutputStreamInfo(0)? };
         self.provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
         let min_nv12 = self.stride * self.height * 3 / 2;
@@ -351,6 +405,7 @@ impl MfDecoder {
                             data: frame_data,
                             pts_us: pts_100ns / 10,
                             decode_us: start.elapsed().as_micros() as u64,
+                            color_space: self.color_space,
                         });
                     }
                 }
@@ -598,6 +653,7 @@ impl FfmpegDecoder {
                             data: buf,
                             pts_us: seq * 16_667,
                             decode_us: t0.elapsed().as_micros() as u64,
+                            color_space: ColorSpace::for_size(width, height),
                         };
                         seq += 1;
                         if tx.send(Ok(frame)).is_err() {
