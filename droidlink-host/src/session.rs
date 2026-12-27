@@ -233,6 +233,73 @@ pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
     ))
 }
 
+/// Run the bounded private display fixture with the bundled agent only. It
+/// never opens a forwarding rule or operates on the user's default display.
+pub fn display_lab(adb: &Adb, seconds: u32, codec_bars: bool) -> Result<String> {
+    ensure!(
+        (4..=52).contains(&seconds),
+        "lab duration must be 4..52 seconds"
+    );
+    let d = Deployment::create(adb.pinned()?, None)?;
+    let arg = if codec_bars { " --codec-bars" } else { "" };
+    let suffix = if codec_bars { "-codec" } else { "" };
+    let mut proc = d.adb.service(&format!(
+        "exec:CLASSPATH={} app_process / link.DisplayLab {} {}{arg}",
+        d.jar, d.socket, seconds
+    ))?;
+    proc.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 2048];
+    let mut ready = false;
+    let mut ok = false;
+    let deadline = Instant::now() + Duration::from_secs(65);
+    loop {
+        control::active()?;
+        ensure!(Instant::now() < deadline, "display lab timeout");
+        match proc.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                ensure!(pending.len() < 16384, "oversized fixture output");
+                while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&pending[..i]).trim().to_owned();
+                    pending.drain(..=i);
+                    if line.starts_with("LAB_READY ") {
+                        ensure!(
+                            line.contains(&format!("name=DroidPaneLab-{}{suffix} ", d.socket)),
+                            "lab ownership missing"
+                        );
+                        ready = true;
+                    }
+                    if line.starts_with("LAB_RESULT ") {
+                        ok = line.contains("status=ok ");
+                    }
+                    if line.starts_with("LAB_") {
+                        println!("{line}");
+                        std::io::stdout().flush()?;
+                    } else if !line.is_empty() {
+                        eprintln!("lab runtime: {line}");
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ensure!(
+        ready && ok,
+        "private display unavailable or no verified image"
+    );
+    Ok("private display released".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
