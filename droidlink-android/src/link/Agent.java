@@ -35,7 +35,7 @@ public final class Agent {
     }
     // A disconnected device cannot be reached by the host cleanup handler.
     // Only remove our own expected, randomly named deployment.
-    private static void cleanup(String socket) {
+    static void cleanup(String socket) {
         String path="/data/local/tmp/"+socket+".jar";
         if(path.equals(System.getenv("CLASSPATH")))new File(path).delete();
     }
