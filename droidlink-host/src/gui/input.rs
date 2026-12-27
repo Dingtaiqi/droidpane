@@ -30,6 +30,7 @@ pub enum Action {
     Touch(Phase, Coord, Option<Coord>),
     Request(Command),
     Copy(u32),
+    TogglePower,
 }
 pub enum Feedback {
     Copied(u64, u32, String),
@@ -218,6 +219,9 @@ pub fn drive(
     let mut next = 1u32;
     let mut live = None;
     let mut touch_seq = 0u32;
+    // A power override belongs to this connection. Only an ACK may change
+    // our idea of its state. Android releases it when the connection ends.
+    let mut panel_off = false;
     let mut since = Instant::now();
     queue.connection(true);
     struct Disconnect<'a>(&'a InputQueue);
@@ -273,6 +277,15 @@ pub fn drive(
             }
             Action::Request(command) => (command, None),
             Action::Copy(version) => (Command::Copy, Some(version)),
+            Action::TogglePower => {
+                if display != 0 {
+                    feedback(Feedback::Status(
+                        "Panel power is available on display 0 only",
+                    ));
+                    continue;
+                }
+                (Command::ScreenPower { on: panel_off }, None)
+            }
         };
         if matches!(command, Command::CancelTouch) {
             live = None;
@@ -282,12 +295,31 @@ pub fn drive(
             Reply::Done => match command {
                 Command::Key { .. } => feedback(Feedback::Delivered(Kind::Key)),
                 Command::Scroll { .. } => feedback(Feedback::Delivered(Kind::Scroll)),
+                Command::ScreenPower { on } => {
+                    panel_off = !on;
+                    eprintln!("panel display={display} on={on} accepted=true");
+                    feedback(Feedback::Status(if on {
+                        "Panel override released"
+                    } else {
+                        "Panel off · Alt+O to restore"
+                    }));
+                }
                 _ => {}
             },
             Reply::Clipboard(s) => {
                 if let Some(version) = clipboard_version {
                     feedback(Feedback::Copied(generation, version, s));
                 }
+            }
+            Reply::Unavailable | Reply::InputRejected
+                if matches!(command, Command::ScreenPower { .. }) =>
+            {
+                eprintln!(
+                    "panel display={display} accepted=false (unsupported or permission denied)"
+                );
+                feedback(Feedback::Status(
+                    "Panel control unsupported or denied by Android",
+                ));
             }
             Reply::Unavailable => feedback(Feedback::Status("Text or clipboard unavailable")),
             Reply::InputRejected => feedback(Feedback::Status("Android input rejected")),
@@ -384,6 +416,56 @@ mod tests {
         assert!(q.current(new) && new != old);
         q.connection(false);
         assert!(!q.current(new));
+    }
+    #[test]
+    fn panel_toggle_retries_off_only_on_a_new_keypress_after_a_denial() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let queue = InputQueue::default();
+        let tx = queue.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let server = std::thread::spawn(move || -> Result<()> {
+            let mut peer = listener.accept()?.0;
+            peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut data = Vec::new();
+            Header::receive(&mut peer, &mut data)?.expect(Kind::LiveTouch, 0, 0)?;
+            Header::new(Kind::Ack, 0, 0).send(&mut peer, &[])?;
+            let start = Instant::now();
+            while !tx.connected() {
+                ensure!(start.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            for (seq, on) in [(1, 0u8), (2, 0), (3, 1)] {
+                assert!(tx.enqueue(Action::TogglePower));
+                Header::receive(&mut peer, &mut data)?.expect(Kind::ScreenPower, 0, seq)?;
+                assert_eq!(data, [on]);
+                if seq == 1 {
+                    Header::new(Kind::Rejected, 0, seq).send(&mut peer, &2u32.to_be_bytes())?;
+                } else {
+                    if seq == 3 {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Header::new(Kind::Ack, 0, seq).send(&mut peer, &[])?;
+                }
+            }
+            Header::receive(&mut peer, &mut data)?.expect(Kind::End, 0, 0)?;
+            Ok(())
+        });
+        let mut notes = Vec::new();
+        drive(&mut client, 0, &queue, &done, |f| {
+            if let Feedback::Status(s) = f {
+                notes.push(s);
+            }
+        })?;
+        server.join().unwrap()?;
+        assert_eq!(notes.len(), 3);
+        assert!(
+            notes[0].contains("denied")
+                && notes[1].contains("off")
+                && notes[2].contains("released")
+        );
+        Ok(())
     }
     #[test]
     fn multiplex_controls_touch_pinch_and_denial_without_replay() -> Result<()> {

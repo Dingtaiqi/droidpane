@@ -235,13 +235,16 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
     }
     if alt && !ctrl {
         match vk {
-            0x46 | 0x48 | 0x42 | 0x53 | 0x49 => {
+            0x46 | 0x48 | 0x42 | 0x53 | 0x49 | 0x4f => {
                 if !repeating {
                     match vk {
                         0x46 => toggle(hwnd),
                         0x48 => key(3, 0),
                         0x42 => key(4, 0),
                         0x53 => state(|st| st.capture = true),
+                        0x4f => {
+                            send(Action::TogglePower);
+                        }
                         _ => state(|st| st.hide_stats = !st.hide_stats),
                     }
                 }

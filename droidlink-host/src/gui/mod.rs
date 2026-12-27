@@ -151,7 +151,7 @@ mod win {
   --live-seconds N       Stop a live session after 1..600 seconds
 
 Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
-         Alt+I statistics | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
+         Alt+I statistics | Alt+O panel on/off (display 0) | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
          Right back | Middle home | Wheel scroll | Drop files into Download";
 
     impl GuiOpts {
