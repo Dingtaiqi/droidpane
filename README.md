@@ -1,10 +1,85 @@
-# DroidPane 0.2.0
+<div align="center">
 
-面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+# DroidPane
 
-## 从 Windows 开始
+**Zero-root, zero-APK Android screen mirroring & control engine built in Rust — featuring D3D11/DXGI zero-copy decoding, seamless hot rotation, multi-display isolation, and resumable SHA-256 file transfer.**
 
-授权目标设备的 ADB 连接，在同一目录运行以下命令。`doctor` 和 `displays` 只读。打开实时窗口时程序才部署临时 DEX，并按需使用独立的输入、视频和文件会话。关闭窗口后释放这些会话。
+<p>
+  <a href="https://github.com/Dingtaiqi/droidpane/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Dingtaiqi/droidpane?style=flat-square&color=1f6feb" /></a>
+  <a href="https://github.com/Dingtaiqi/droidpane/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Dingtaiqi/droidpane/ci.yml?branch=main&style=flat-square&label=CI" /></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-2f81f7?style=flat-square" />
+  <img alt="Android" src="https://img.shields.io/badge/Android-API%2029%2B%20(UID%202000)-3fb950?style=flat-square" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024%20edition-dea584?style=flat-square&logo=rust&logoColor=white" />
+  <img alt="License" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-8b949e?style=flat-square" />
+</p>
+
+<p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
+
+</div>
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="DroidPane end-to-end architecture" width="940" />
+</p>
+
+---
+
+## Highlights
+
+- **True D3D11 / DXGI Zero-Copy Pipeline (Windows)** — Decodes H.264 / HEVC via Media Foundation directly onto a shared D3D11 NV12 texture (`IMFDXGIDeviceManager` + `IMFDXGIBuffer::GetResource`) and runs single-pass BT.709 NV12→BGRA crop, scale, and color conversion on `ID3D11VideoProcessor`. Reaches **398.05 FPS on 1080p HEVC** (~2.56% CPU, **2.25 ms** decode+present P50) — **2.98× faster** than CPU NV12 upload, with automatic fallback (`--no-dxgi-zero-copy`) for older drivers.
+- **Zero-Root, Zero-APK Ephemeral Agent** — Streams a single embedded DEX (`droidlink-agent.jar`) straight from binary memory via ADB `sync:` and runs it under standard shell **UID 2000** (`app_process`). Nothing is permanently installed on the phone, and RAII cleanup removes temporary files and forwards on exit.
+- **Seamless Hot Rotation & Multi-Display** — Polls display metadata continuously and reconfigures `VirtualDisplay` + `MediaCodec` in place on rotation or resize with `VIDEO_CONFIG` generation tracking, keeping the last valid frame visible until the new IDR arrives. Mirror multiple displays concurrently via independent processes and isolated sockets.
+- **Full Desktop Interaction** — Low-latency `LIVE_TOUCH` (up to 10-finger snapshots), `Ctrl+Drag` symmetric pinch-to-zoom, horizontal/vertical scroll wheel, full keyboard + IME UTF-16 surrogate pair → Unicode delivery, on-demand `Ctrl+C` / `Ctrl+V` plain-text clipboard sync (no background polling), Per-Monitor-V2 DPI, borderless fullscreen, and native WIC PNG screenshots.
+- **Resumable SHA-256 File Transfer (`FilesV2`)** — Drag and drop 1–32 files directly onto the window (or use the CLI/Python SDK) to upload into `/sdcard/Download/` with 256 KiB chunking, prefix SHA-256 verification for mid-stream resume, full-file SHA-256 verification before atomic publish, and no-overwrite protection.
+- **Win32 Named Shared Memory Feed (`DLFB`)** — Exposes a continuous Annex-B GOP snapshot (`Local\DroidLink-*`, 64 B header + up to 32 MiB buffer) guarded by a mutex and `-Retired` event so external consumers (capture pipelines, computer vision, recorders) can attach read-only without touching disk.
+- **Zero-Dependency Python SDK** — `python/droidlink.py` uses only the Python standard library over loopback IPC with progress/cancellation callbacks.
+
+## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="Windows 11 DXGI zero-copy vs CPU upload benchmark chart" width="900" />
+</p>
+
+Measured on **2026-12-27** on Windows 11 x64 (hidden window matching source dimensions, VSync off, median of 3 runs × 300 frames after 8-frame warmup). All 24 runs passed the BT.709 color probe with max RGB channel delta ≤ 2.
+
+| Codec | Resolution | DXGI Zero-Copy (FPS) | CPU Upload (FPS) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| H.264 | 1280×720 | **711.97** | 351.56 | 2.03× |
+| H.264 | 1920×1080 | **398.15** | 170.97 | 2.33× |
+| HEVC | 1280×720 | **664.85** | 222.62 | 2.99× |
+| HEVC | 1920×1080 | **398.05** | 133.66 | 2.98× |
+
+> These numbers measure **host decode + present throughput**, not Android capture or display refresh rate. Detailed timing definitions, path verification, and BT.709 fallback notes are in [GPU.md](GPU.md).
+
+Reproduce locally (requires `ffmpeg` on `PATH` only to synthesize the in-memory test bitstream; normal phone mirroring does not require FFmpeg):
+
+```powershell
+.\droidpane-gui.exe --hidden --bench --codec hevc --width 1920 --height 1080 --decoder mf
+.\droidpane-gui.exe --hidden --bench --codec hevc --width 1920 --height 1080 --decoder mf --no-dxgi-zero-copy
+```
+
+## Comparison with scrcpy
+
+DroidPane targets a different sweet spot: a native Rust host with Windows D3D11/DXGI zero-copy presentation, a shared-memory consumer ABI, resumable SHA-256 transfers, and Python automation. [scrcpy](https://github.com/Genymobile/scrcpy) remains the better choice if you need audio forwarding, macOS/Linux GUI windows, or older Android versions.
+
+| Feature | DroidPane | scrcpy |
+| --- | --- | --- |
+| Host language | Rust (`windows-rs`, zero external GUI framework) | C (SDL2 / FFmpeg) |
+| Windows decode → present | **D3D11 / DXGI zero-copy** (`IMFDXGIDeviceManager` + `VideoProcessor`), auto CPU fallback | FFmpeg decode → SDL2 texture upload |
+| Android agent | Embedded DEX, **no APK**, UID 2000, in-memory ADB `sync:` | Pushed JAR (`app_process`), UID 2000 |
+| Multi-display | Concurrent isolated sessions per `--display ID` | Single session per `--display-id` |
+| Hot rotation / resize | Generation-tracked `VIDEO_CONFIG`, preserves last frame until new IDR | Reconfigures stream / resizes window |
+| Shared-memory video feed | **Built-in Win32 `DLFB` Annex-B GOP** (`--shm`) | Not built-in (use external tools / V4L2 on Linux) |
+| Resumable file transfer | **Built-in `FilesV2`** (256 KiB chunks, SHA-256 prefix & final verify) | Drag-and-drop push (no prefix resume/hash verify) |
+| Automation SDK | **Zero-dependency `python/droidlink.py`** (loopback IPC) | CLI flags (third-party wrappers) |
+| Audio forwarding | Not yet implemented | Supported (Android 11+) |
+| Native GUI OS support | Windows x64 (Linux x64 CLI / IPC) | Windows, Linux, macOS |
+| Minimum Android API | API 29 (Android 10+) | API 21 (Android 5.0+) |
+
+## Quick Start (Windows)
+
+1. Download `droidpane-v0.2.0-x86_64-pc-windows-gnu.zip` from [Releases](https://github.com/Dingtaiqi/droidpane/releases/latest) and extract it (single folder, no installer needed).
+2. Enable USB debugging on your Android device (API 29+) and authorize the host via `adb`. Ensure `adb` is on `PATH` (or set the `ADB` environment variable to its full path).
+3. Run:
 
 ```powershell
 .\droidlink.exe doctor
@@ -12,31 +87,95 @@
 .\droidpane-gui.exe --display 0 --codec h264 --width 720 --height 1280 --fps 60
 ```
 
-多台设备时在程序名后指定 `--serial SERIAL`。需要 HEVC 时改为 `--codec hevc`，Windows 需安装可用的 HEVC 解码器。默认使用 Media Foundation。遇到旧驱动可用 `--no-dxgi-zero-copy` 固定到系统内存 NV12 上传。运行 `droidpane-gui --help` 查看完整选项。
+`doctor` and `displays` are strictly read-only and deploy nothing. Use `--serial SERIAL` when multiple devices are connected, or `--codec hevc` if your Windows system has an HEVC decoder installed. Run `.\droidpane-gui.exe --help` for all options.
 
-| 操作 | 结果 |
+### Hotkeys & Controls
+
+| Input | Action |
 | --- | --- |
-| 鼠标左键、拖动、Ctrl 加左键拖动 | 单指点击或拖动。带 Ctrl 时以按下点为中心对称缩放，越界时收缩双指间距 |
-| 滚轮、水平滚轮 | 按指针所在的源屏位置投递 Android 滚动事件，保留小于一格的增量 |
-| 右键、Alt+B | 返回 |
-| 中键、Alt+H | 主页 |
-| 方向键、功能键、Enter、Backspace、Tab、修改键组合 | 发送 Android KeyEvent。在应用文本框中直接输入文字，IME 的 UTF-16 代理对会合成为一个 Unicode 字符 |
-| Ctrl+C、Ctrl+V | 仅在操作时同步纯文本。复制等待 Android 的新内容，粘贴先验证 Android 剪贴板写入。权限不足时提示，不粘贴上一次的内容 |
-| 拖放 1 至 32 个普通文件 | 工作线程逐个上传至 `/sdcard/Download/`。标题显示文件名、进度与速率。重名拒绝覆盖 |
-| Alt+F 或 F11 | 在当前显示器切换无边框全屏。Esc 退出全屏，实时窗口内的 Esc 交给 Android。关闭窗口可用 Alt+F4 |
-| Alt+S | 按最后成功呈现的源图尺寸写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
-| Alt+I | 切换标题栏的帧率、码率、解码与呈现模式、延迟和丢帧统计 |
+| Left click / drag | Single-finger tap or drag |
+| `Ctrl` + Left drag | Symmetric two-finger pinch-to-zoom centered at cursor |
+| Mouse wheel / horizontal wheel | Android vertical / horizontal scroll (preserves sub-notch deltas) |
+| Right click / `Alt+B` | Back |
+| Middle click / `Alt+H` | Home |
+| Keyboard / IME text | Sends Android `KeyEvent` or Unicode text (synthesizes UTF-16 surrogate pairs) |
+| `Ctrl+C` / `Ctrl+V` | On-demand plain-text clipboard sync (max 256 KiB, no polling) |
+| Drag & drop (1–32 files) | Sequential `FilesV2` upload to `/sdcard/Download/` with progress in title bar |
+| `Alt+F` or `F11` | Toggle borderless fullscreen (`Esc` exits fullscreen; otherwise forwarded to Android) |
+| `Alt+S` | Save source-resolution PNG screenshot to current directory (no borders/title bar) |
+| `Alt+I` | Toggle FPS, bitrate, decode/present path, latency, and drop stats in title bar |
 
-剪贴板同步不后台轮询。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
+## CLI & Python Automation
 
-## 构建和离线复验
+```powershell
+# Offline self-test (no device required)
+.\droidlink.exe self-test 1024
+.\droidlink.exe self-test --stress 16384
 
-仓库 `.cargo/config.toml` 固定了 `CARGO_BUILD_JOBS=2` 与离线模式，使用已缓存依赖和 `Cargo.lock`，不依赖联网、Gradle 或 Android Studio。请预装 JDK 21、Android SDK/build-tools 与 Rust 工具链。
+# Read-only diagnostics & ADB throughput probe
+.\droidlink.exe doctor --stress
+.\droidlink.exe adb-bench 8
 
-先构建 Java。脚本使用 JDK 21、Android SDK platform 36 和 build-tools 36.0.0，在 `target/android` 产生 `classes.dex` 和 `droidlink-agent.jar`。Rust 构建需要此 JAR，修改 Java 后必须重新运行脚本。集成测试还需 Python 3。
+# Stream raw H.264/HEVC to Win32 shared memory & inspect live frames
+.\droidlink.exe --display 0 stream --codec h264 --retries 4
+.\droidlink.exe frame-info Local\DroidLink-EXAMPLE
+.\droidpane-gui.exe --shm Local\DroidLink-EXAMPLE
+
+# Touch gestures (logical display coordinates)
+.\droidlink.exe --display 0 touch 300 400
+.\droidlink.exe swipe 500 900 500 200 350
+.\droidlink.exe pinch 500 600 70 230 300
+
+# Resumable SHA-256 verified file transfer
+.\droidlink.exe push local.bin /sdcard/Download/new.bin --resume --progress
+.\droidlink.exe pull /sdcard/Download/new.bin fresh-copy.bin --resume --progress
+
+# Clipboard (UTF-8, max 256 KiB)
+.\droidlink.exe clip-set "Hello"
+.\droidlink.exe clip-get
+```
+
+Using the stdlib-only Python SDK:
+
+```python
+from python.droidlink import DroidLink
+
+with DroidLink("./target/release/droidlink", display=0) as host:
+    print(host.doctor())
+    print(host.displays())
+
+    def on_progress(phase, done, total, resumed):
+        print(f"{phase}: {done}/{total} (resumed={resumed})")
+        return True  # return False to cancel
+
+    host.pull("/sdcard/Download/demo.bin", "demo.bin", resume=True, progress=on_progress)
+```
+
+## Troubleshooting & Scope
+
+- **`DroidPane requires the ADB shell UID` / `app_process closed before READY: Killed`** — The device agent enforces standard shell **UID 2000** and refuses to run as root (`UID 0`). If your device is rooted and has **ADB Root** enabled (for example in KernelSU/Magisk settings or via `adb root`), disable ADB Root or run `adb unroot` so `adbd` spawns `app_process` as UID 2000.
+- **Older GPU drivers / decode errors** — Pass `--no-dxgi-zero-copy` to force system-memory NV12 upload through D3D11, or `--decoder auto` to allow fallback to FFmpeg if available on `PATH`.
+- **Protected windows (`FLAG_SECURE`)** — Android blocks hardware capture of DRM or secure surfaces; they appear blank or black by OS policy.
+- **OEM restrictions** — Non-public display, input, and clipboard APIs depend on Android version (API 29+) and vendor policy. Clipboard reads/writes are never polled and fail cleanly with `REJECTED` when disallowed.
+- **Binary protocol & full reference** — See [ARCHITECTURE.md](ARCHITECTURE.md) for the `DLNK` 28-byte frame format, security/ownership model, and session lifecycle; [GPU.md](GPU.md) for rendering and color probe verification; [droidlink-android/DISPLAY-LAB.md](droidlink-android/DISPLAY-LAB.md) for the private display test harness; and [README.zh-CN.md](README.zh-CN.md) for the full opcode and `DLFB` shared-memory layout tables.
+
+## Building from Source
+
+Prerequisites: **JDK 21**, **Android SDK** (`platforms;android-36`, `build-tools;36.0.0`), **Rust** (stable, edition 2024), **Python 3**, and `x86_64-w64-mingw32-gcc` when cross-compiling Windows binaries from Linux.
+
+`.cargo/config.toml` defaults to `net.offline = true` and `build.jobs = 2` for reproducible offline builds. When building online for the first time, fetch crates once:
 
 ```bash
+export ANDROID_SDK_ROOT=/path/to/android-sdk
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+
+cargo fetch --locked --config net.offline=false
+cargo fetch --locked --target x86_64-pc-windows-gnu --config net.offline=false
+
+# Build & verify Android DEX + JVM unit tests (must run before cargo build)
 ./droidlink-android/build.sh
+
+# Full verification suite
 cargo fmt --all -- --check
 cargo test --offline --locked --workspace
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
@@ -44,177 +183,20 @@ cargo clippy --offline --locked --workspace --all-targets --target x86_64-pc-win
 cargo build --release --offline --locked --workspace
 cargo build --release --offline --locked --target x86_64-pc-windows-gnu
 bash conformance/run.sh
-cargo build --offline --locked --release --target x86_64-pc-windows-gnu --example codec-check
 target/release/droidlink self-test 1024
-target/release/droidlink self-test --stress 16384
 ```
 
-Windows 使用 `target/x86_64-pc-windows-gnu/release/` 下的 `droidlink.exe` 和 `droidpane-gui.exe`，两者都内嵌同一 Agent。不需要将 JAR、源码或缓存拷到 Windows。CLI 使用 `PATH` 中的 adb，或将 `ADB` 环境变量设置为本机 adb 可执行文件全路径。支持本机默认 5037、`ANDROID_ADB_SERVER_PORT` 或 `ADB_SERVER_SOCKET=tcp:127.0.0.1:PORT`。
+Windows outputs are written to `target/x86_64-pc-windows-gnu/release/{droidlink.exe,droidpane-gui.exe}`, each embedding the freshly built `droidlink-agent.jar`.
 
-## 命令
+## Contributing
 
-```text
-droidlink --help
-droidlink self-test 1024
-droidlink self-test --stress 16384
-droidlink displays
-droidlink doctor
-droidlink doctor --stress
-droidlink adb-bench 8
-```
+Contributions, bug reports, and device compatibility reports are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
-`self-test` 完全离线。普通模式接受 1 至 16384 帧，压力模式接受 128 至 16384 帧，默认 4096 帧。Windows 压力模式的独立读者在第 2 至 9、56 至 67 帧持锁，分别验证同一 GOP 内补齐与跨 IDR 重建。Linux 模拟相同的跳过区间。
+## License
 
-`displays`、`doctor` 和 `adb-bench` 只读，不部署 JAR，不调用 su。`doctor --stress` 将设备固定后执行基础诊断、显示枚举和三次 8 MiB 内存回显。多设备时在命令前加 `--serial SERIAL`。回显测试通过本机 ADB 服务将 N MiB（1 至 64）从内存送到设备端的 `head -c N_BYTES`，并行读回并比较 SHA-256。计时包含连接与设备命令启动，哈希在计时外计算。有效载荷速率按 N/耗时计算，双向总量计两遍，MB 为十进制。
+Dual-licensed under either of:
 
-以下操作会临时部署 JAR，部分会改变设备或宿主状态，只能在获准的测试机执行。默认使用 ADB sync 在内存中完成上传。另可用 `--jar FILE` 选择受信任的本地 JAR 并通过 adb push 部署。每次只使用单个随机文件、单个随机抽象套接字以及动态端口转发。主机以 RAII 尽力清理。突然断电、物理拔线或强制结束程序可能令设备端残留 `/data/local/tmp/dl-<随机值>.jar` 或转发，恢复后应按本会话文件名及端口检查，避免影响其他会话。
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-```text
-droidlink --display 0 stream --codec h264 --retries 4
-droidlink --display 0 stream-bench --seconds 10 --width 720 --height 1280 --fps 60 --bitrate 8000000 --codec h264 --retries 1
-droidlink --display 7 stream-bench --seconds 10 --codec hevc
-droidlink --display 7 touch 300 400
-droidlink swipe 500 900 500 200 350
-droidlink pinch 500 600 70 230 300
-droidlink multi_touch 300 200 300 150 250 400 300 450 250 300 500 300 600
-droidlink push local.bin /sdcard/Download/new.bin --resume --progress
-droidlink pull /sdcard/Download/new.bin fresh-copy.bin --resume --progress
-droidlink clip-set "Hello"
-droidlink clip-get
-```
-
-* 显示编号应取自 displays。坐标是目标屏当前逻辑像素，不会随编码分辨率自动映射。命令行坐标与 GUI 不同，GUI 会按当前可见内容映射。多指每四个数字为一条轨迹的起止坐标，最多十指，共同持续 2 至 60000 ms。端点之间约每 8 ms 一次 MOVE。非常短的物理位移仍受 Android 应用触控阈值约束。
-* 每个视频会话选择已有的源屏。独立启动多个进程可并行采集，无需共享文件或输入通道。断线可重建会话和映射并重新计时，允许重试 0 至 10 次，默认 4 次。退避依次为 200、400、800、1600、3200 ms，之后上限 5 秒。同一序列号上 `pull --resume` 可在传输断开后重试 3 次。输入、上传和剪贴板操作均不自动重放。遇到错误应核对设备端实际状态再决定是否重试。
-* 接收端完成 SHA-256 校验才发布文件，拒绝覆盖已有文件。宿主使用同目录硬链接发布，目标文件系统需支持硬链接。Android 依赖 shell 文件权限。剪贴板仅传输 UTF-8 文本，上限 256 KiB，受 Android 系统策略约束。不要在命令行中放敏感内容。
-* 仅显式 `droidlink doctor --debug-root` 触发单独的特权探针，在基础检查前即固定设备序列号，断开时不会自动切换设备。基础检查与额外探针分段显示。探针通过设备已有的 su 命令确认实际 UID 为 0，并要求 display 和 input 两组过滤结果均非空，任一失败或超时均报错。普通会话和 IPC 均无此功能。
-* DEX 的最低 API 为 29。镜像、输入和剪贴板依赖 Android 非公开接口与 shell 权限，目标是支持相应 API 的较新版本。低版本或 OEM 限制下会返回错误。镜像需要支持给定几何尺寸与帧率的硬件编码器。受保护内容可能空白。Linux 使用命令行或外部消费者，Windows 另有原生渲染窗口。
-
-## 流式文件
-
-文件以最多 256 KiB 一块传输。`--resume` 在目标同一目录保留 `.目标名.droidlink.part`，中断后重复原命令即可续传。双方重新读完现有前缀，按字节偏移核对 SHA-256，允许非整块偏移。前缀不符时停止，保留原部分文件。整文件摘要通过后才发布。上传最后的确认若在断线时丢失，应先检查远端目标是否已经生成。默认不保留未完成的临时文件。
-
-`--progress` 输出校验和传输两个阶段的字节进度。`Ctrl+C` 请求关闭连接，`--cancel-after N` 可在本次新增字节达到阈值后的块边界模拟中断。文件数据和前缀校验没有总时限，启动通道 EOF 后为已发送的摘要或确认留出 750 ms，仍未结束时中断残留转发。其他网络静默且未返回断连时可用 Ctrl+C 退出。重连时保留本次调用的取消阈值，进度回调报错会取消传输并原样抛出异常。CLI 的 payload_MBps 只计本轮新增字节，耗时包含前缀校验。
-
-## 视频和实时统计
-
-`stream` 连续采集到用户中止或重试耗尽。`Ctrl+C` 触发协作退出和本次会话清理。`stream-bench` 每轮默认采集 5 秒，可通过 `--seconds` 指定 1 至 600 秒。两种命令共享编码参数，均只在 CLI 可用。`reconnects` 是本次命令已尝试的累计重连次数，包含设备暂时离线时失败的尝试。重连会重置本轮帧率、时延、缓冲和映射。连续模式提前收到 END 时也会按重连策略处理。
-
-每 250 ms 左右轮询显示列表，输出 added、removed、resized、rotated 事件。目标移除时等待原 ID 重新出现，其他屏变化不重启当前编码器。分辨率或旋转变化后按当前屏比例重新选择编码尺寸，宽高参数是可随方向交换的边界，实际尺寸对齐到偶数。屏幕切换会重置缓冲并等待新的参数集与 IDR。硬件编码器还须支持所选尺寸。
-
-实时行约每秒输出一次，FPS 与 MBps 从本次流启动累计，分位数基于最近 4096 个可用样本。encode 是源帧 PTS 到编码输出出队的估计，transport 是发送至接收完整访问单元，buffer 是宿主收到单元到完成 GOP 处理及发布，end_to_end 截止到宿主发布，未计外部解码和显示。模拟流的 encode 仅是构造测试数据的耗时。每次连接另发五次校时 PING，选最小 RTT 的中点估计宿主与 Android 单调时钟之差。uncertainty_est_us 包含半个校准 RTT、2 微秒舍入和假设 200 ppm 的相对漂移，实际网络不对称和休眠可能超出该估计。负值在容差内按 0 计，不合理 PTS 单独计入 invalid_clock_samples，缺失样本显示 n/a。
-
-## 共享内存
-
-Windows `stream` 和 `stream-bench` 会在每次建立会话时向 stdout 输出 `mapping=Local\DroidLink-...`。用另一进程执行 `droidlink frame-info NAME` 可在会话期间抽查元数据和负载 SHA-256。外部程序使用 OpenFileMappingW 和 MapViewOfFile 只读映射 64 + 33554432 字节，OpenMutexW 打开名称附加 `-Mutex` 的同步对象。只有在 WaitForSingleObject 返回 WAIT_OBJECT_0 时才读取，持锁期间可直接消费字节，结束后 ReleaseMutex。锁废弃或映射重建时必须重新打开。
-
-读者持有数据互斥锁后，按次用 OpenEventW 和 SYNCHRONIZE 权限打开同名加 `-Retired` 的手动复位事件。只有 WaitForSingleObject 零等待返回 WAIT_TIMEOUT、映射头有效且来源仍是当前会话时才可消费。每次检查后立即关闭事件句柄。事件不存在、已触发、检查失败或发布进程已退出时应停止读取并丢弃旧解码状态。宿主正常退出时先发出失效信号，再用最多 100 ms 尝试清空头部。若读者长期持锁，旧字节可能仍在，不能仅凭魔数判定发布者存活。进程突遭强杀时无法保证发出失效信号，读者应同时观察发布进程退出和新的映射名。
-
-| 小端偏移 | 字段 |
-| --- | --- |
-| 0 | 4 字节 DLFB |
-| 4, 8, 12 | u32 版本 2、display_id、最新 seq |
-| 16, 20 | u32 flags、payload_len |
-| 24, 28 | u32 宽、高 |
-| 32 | u64 编码器时间戳，微秒 |
-| 40 | u32 codec，0 为 H.264，1 为 HEVC |
-| 44, 48 | u32 首个 IDR 的 seq、开头参数集总字节数 |
-| 52, 56, 60 | u32 旋转四分之一圈数、源逻辑宽高 |
-| 64 | 长度为 payload_len 的码流 |
-
-Android 在 MediaCodec 输出格式变化时读取当前缓冲区可读范围内的 `csd-0`、`csd-1` 及 HEVC 的 `csd-2`，单次合计上限 1 MiB。编码器另外发出的普通配置包、图像包及混合包仍按原顺序发送。Rust 以 NAL 内容判断边界，首个 IDR 前出现重复的相同配置子集时保留已收齐的配置。参数发生冲突或开始新的配置序列时，重新收齐所需参数后才允许发布 IDR。只发送变化部分且不再补齐其他参数的编码器可能持续等待。
-
-flags 的低两位为最新访问单元的关键帧和配置标志。缓冲器检查实际 NAL 单元，H.264 需要 SPS/PPS 和 IDR 类型 5，HEVC 需要 VPS/SPS/PPS 和 IDR 类型 19 或 20。只支持按访问单元分帧的 Annex-B 或四字节长度前缀。共享内存内容统一为 Annex-B。容量 32 MiB，超限后不再追加依赖帧，直到下个 IDR。参数集按常见单编码配置处理，不支持任意多路参数集切换或跨包拼装 NAL。
-
-互斥等待超过 2 ms 时仅跳过这一次发布，计入 shm_skipped。宿主仍缓存所有依赖帧，下次成功加锁时补齐同一 GOP 的全部欠缺字节，或替换为新 GOP。dropped_waiting_idr 记录缺失配置或等待可解码 IDR 时被抑制的帧。读取端每次都能从有效快照开头独立解码。若保留解码状态，仅当映射、首序号及配置保持一致时才可从上次观察到的字节长度继续追加。换代、重新连接或无法确认连续性时丢弃解码状态并从快照开头重放，魔数无效时等待下一次发布。该机制允许跳过旧 GOP，不适合作无损归档。
-
-## Python 与协议
-
-`python/droidlink.py` 仅依赖 Python 标准库。客户端启动本地 IPC 子进程，使用随机端口和随机令牌。每个请求是一组以 NUL 分隔的 UTF-8 字段，令牌在前，半关闭写端表示结束。响应首字段为 OK 或 ERR。IPC 用于控制命令，视频和特权探针仅由 CLI 启动。IPC 保留精确字段值 `--debug-root`，剪贴板内容恰为该字符串时同样会拒绝。
-
-```python
-from droidlink import DroidLink
-
-with DroidLink("./target/release/droidlink", display=0) as host:
-    print(host.doctor())
-    print(host.displays())
-    # 获准传输时取消或继续。回调明确返回 False 表示取消。
-    def progress(phase, done, total, resumed):
-        print(phase, done, total, resumed)
-        return True
-
-    # host.pull("/sdcard/Download/demo.bin", "demo.bin", resume=True, progress=progress)
-```
-
-带进度回调的文件请求改用双向 IPC，在请求前加 ASCII @ 和大端 u32 长度。每块由服务端发送 PROGRESS 行，客户端 30 秒内回复 + 继续或 - 取消。传输期间不会强制使用 Python 默认 120 秒的单次调用超时。
-
-网络帧头见架构文档。下表中所有多字节数值均为大端。每条新数据流从 seq 0 开始，视频和文件结束帧的序号为下一序号。
-
-| Opcode | 载荷 |
-| --- | --- |
-| 1 PING, 2 PONG, 3 ACK, 7 END | 空 |
-| 4 ERROR | UTF-8 错误，最多 4096 字节 |
-| 5 STREAM | 六个 u32，宽、高、fps、bps、秒数、codec。秒数为 0 表示连续采集，1 至 600 表示定时采集 |
-| 6 VIDEO | 编码帧或配置，最多 8 MiB |
-| 8 TOUCH | u8 action、action_index、pointer_count、保留 0，然后逐指 u8 id、u32 x、u32 y。pts_us 为相对 DOWN 的微秒数 |
-| 9 PUSH, 10 PULL | UTF-8 绝对路径 |
-| 11 BLOCK, 12 DIGEST | 最多 256 KiB 数据块、32 字节 SHA-256 |
-| 13 SET_CLIP, 14 GET_CLIP | 空，随后使用 BLOCK/DIGEST |
-| 15 STAMP | 与后续 VIDEO 同序号，载荷为 u64 出队时间，头内 pts_us 为发送时间 |
-| 16 DISPLAY | 六个 u32，事件码 1 新增、2 移除、3 改尺寸、4 旋转，源宽高、旋转、编码宽高，事件独立编号 |
-| 17 FILE_PUT, 18 FILE_GET | u8 是否续传、u64 上传总长或下载偏移、UTF-8 绝对路径 |
-| 19 PREFIX | u64 上传偏移或下载总长、32 字节前缀摘要 |
-| 20 PROCEED | 空，前缀一致后允许发送 BLOCK，结束时 DIGEST 覆盖整个文件 |
-| 21 LIVE_TOUCH | 空，开启低延迟持久交互触控会话（`TOUCH` 即时注入，`ACK` 按抬起边界返回，`PING`/`PONG` 保活，`END` 关闭） |
-| 22 KEY | 两个 u32，Android 键码和修饰键位。每个请求配对按下和抬起 |
-| 23 TEXT | 有效 UTF-8，1 至 262144 字节。普通可映射字符通过虚拟键盘，其他文字经校验后粘贴 |
-| 24 COPY、25 CLIP_TEXT | 空请求和本次复制产生的 UTF-8 文本，禁止 NUL |
-| 26 REJECTED | u32，1 表示文本或剪贴板不可用，2 表示输入被拒绝。连接仍可继续使用 |
-| 27 SCROLL | 逻辑位置 x、y 各一个 u32，竖向和横向增量各一个 i32，每格 120 |
-| 28 PASTE | UTF-8 文本，先写入设备剪贴板并回读确认，再执行粘贴 |
-| 29 VIDEO_CONFIG | 六个 u32，编码、逻辑宽高、旋转四分之一圈数、编码宽高。沿用下一帧序号，不消耗 VIDEO 序列 |
-| 30 CANCEL_TOUCH | 空载荷，在旧窗口失去捕获或源屏变化时取消尚未结束的触控 |
-
-输入请求序号从 1 递增，跳过 0。ACK、拒绝和文本回复均须匹配请求的显示编号与序号。握手和一组手势结束的 ACK 仍用 0。生产宿主与 Agent 必须配套更新。
-
-## 原生窗口与性能复现
-
-可直接使用 `droidpane-gui.exe`，或经 `droidlink.exe gui [options]` 启动。同一台机器使用相同帧数、尺寸和 VSync 设置比较。示例中的基准依赖 PATH 的 FFmpeg 在内存生成压缩流，播放手机画面走原生 MF 时无需 FFmpeg。
-
-```powershell
-.\droidpane-gui.exe --ui-self-test
-.\droidpane-gui.exe --demo --seconds 2
-.\droidpane-gui.exe --hidden --bench --codec h264 --width 1280 --height 720 --decoder mf
-.\droidpane-gui.exe --hidden --bench --codec h264 --width 1280 --height 720 --decoder mf --no-dxgi-zero-copy
-.\droidpane-gui.exe --shm Local\DroidLink-EXAMPLE
-```
-
-`--bench` 默认计时 300 帧，另有 8 帧预热，`--bench-frames N` 可调整。`--hidden` 不激活窗口。隐藏的实时会话还须加 `--live-seconds N`（1 至 600 秒）。SHM 模式只读，名称来自另一个进程的 `mapping=` 输出。编码字节在读锁内复制，DXGI 零拷贝指解码后的 NV12 纹理到视频处理器之间的路径。
-
-### Windows 11 参考数据
-
-2026-12-27 在同一 Windows 11 x64 主机按 8 种组合各测 3 轮、每轮 300 帧。表中列出各轮 FPS 的中位数，均用隐藏窗口、匹配源尺寸的渲染区域和关闭的 VSync。24 轮全部通过色卡校验，最大通道误差 2。此处为本机吞吐，不能推算手机采集或屏幕刷新速率。计时及真实路径判据见 [GPU.md](GPU.md)。
-
-| 编码 | 尺寸 | DXGI 直连 FPS | CPU 上传 FPS |
-| --- | --- | ---: | ---: |
-| H.264 | 1280×720 | 711.97 | 351.56 |
-| H.264 | 1920×1080 | 398.15 | 170.97 |
-| HEVC | 1280×720 | 664.85 | 222.62 |
-| HEVC | 1920×1080 | 398.05 | 133.66 |
-
-### 设备验收
-
-先看 [私有显示实验说明](droidlink-android/DISPLAY-LAB.md)。在第一个终端运行 `droidlink display-lab 36 --codec-bars`，以本次 `LAB_READY` 返回的非零显示编号替换第二个终端命令中的 `N`。
-
-```powershell
-.\droidpane-gui.exe --display N --hidden --live-seconds 33 --lab-bars --codec hevc --decoder mf --fps 30
-```
-
-该检查要求每代实际呈现后核对颜色及内存 PNG，至少四代。只有在 `LAB_LOCAL_INPUT=true keys=1 scroll=1` 时才附加 `--lab-controls`。它向本进程隐藏 HWND 发送方向键和滚轮消息，核对实验 View 的 ACK。`--lab-drop PATH` 会经真实 WM_DROPFILES 和 FilesV2 将指定文件上传到设备 Download 目录，请只选择明确允许上传的测试文件。普通窗口不会自动发测试事件。
-
-## 验收范围
-
-* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、30 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
-* `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
-* Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
-* GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。
-* 本轮在用户授权的主屏上验证两种编码的短时镜像。私有显示独立检查真实方向与尺寸变化、硬件编码、端到端色卡和临时文件。方向键及滚轮发送到设备上未附着的实验 View，不改变前台应用。普通应用焦点和系统剪贴板权限仍依赖设备策略。
+at your option.

@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" width="920" height="380" role="img" aria-label="Windows 11 decode and present benchmark chart comparing DXGI zero-copy against CPU NV12 upload">
+  <defs>
+    <style>
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .row-label { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .row-sub { font: 400 11px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #8b949e; }
+      .val { font: 700 12px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #e6edf3; }
+      .val-muted { font: 600 11.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #9ba5b1; }
+      .speedup { font: 700 11px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #56d364; }
+      .axis { font: 400 11px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #6e7681; }
+      .legend { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+      .footer { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+    </style>
+    <linearGradient id="bar-dxgi" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1f6feb"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="919" height="379" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Header -->
+  <text x="30" y="34" class="title">Windows 11 Decode + Present Throughput (FPS)</text>
+  <text x="30" y="54" class="subtitle">Media Foundation D3D11/DXGI Zero-Copy vs. System-Memory NV12 CPU Upload — Higher is better</text>
+
+  <!-- Legend -->
+  <rect x="615" y="25" width="14" height="12" rx="3" fill="url(#bar-dxgi)"/>
+  <text x="635" y="35" class="legend">DXGI Zero-Copy</text>
+  <rect x="758" y="25" width="14" height="12" rx="3" fill="#484f58"/>
+  <text x="778" y="35" class="legend">CPU Upload</text>
+
+  <!-- Gridlines (x=190 to x=830 => width=640 for 800 FPS, 0.8 px per FPS) -->
+  <g stroke="#21262d" stroke-width="1">
+    <line x1="190" y1="82" x2="190" y2="314"/>
+    <line x1="350" y1="82" x2="350" y2="314"/>
+    <line x1="510" y1="82" x2="510" y2="314"/>
+    <line x1="670" y1="82" x2="670" y2="314"/>
+    <line x1="830" y1="82" x2="830" y2="314"/>
+  </g>
+  <text x="190" y="330" text-anchor="middle" class="axis">0</text>
+  <text x="350" y="330" text-anchor="middle" class="axis">200</text>
+  <text x="510" y="330" text-anchor="middle" class="axis">400</text>
+  <text x="670" y="330" text-anchor="middle" class="axis">600</text>
+  <text x="830" y="330" text-anchor="middle" class="axis">800 FPS</text>
+
+  <!-- Row 1: H.264 1280x720 (711.97 vs 351.56 => 2.03x) -->
+  <text x="30" y="106" class="row-label">H.264 · 720p</text>
+  <text x="30" y="122" class="row-sub">1280×720</text>
+  <rect x="190" y="90" width="569.6" height="18" rx="4" fill="url(#bar-dxgi)"/>
+  <text x="768" y="103" class="val">711.97</text>
+  <rect x="190" y="112" width="281.2" height="15" rx="4" fill="#484f58"/>
+  <text x="480" y="124" class="val-muted">351.56</text>
+  <rect x="836" y="89" width="54" height="20" rx="10" fill="#163024" stroke="#3fb950" stroke-opacity="0.6"/>
+  <text x="863" y="103" text-anchor="middle" class="speedup">2.03×</text>
+
+  <!-- Row 2: H.264 1920x1080 (398.15 vs 170.97 => 2.33x) -->
+  <text x="30" y="164" class="row-label">H.264 · 1080p</text>
+  <text x="30" y="180" class="row-sub">1920×1080</text>
+  <rect x="190" y="148" width="318.5" height="18" rx="4" fill="url(#bar-dxgi)"/>
+  <text x="517" y="161" class="val">398.15</text>
+  <rect x="190" y="170" width="136.8" height="15" rx="4" fill="#484f58"/>
+  <text x="335" y="182" class="val-muted">170.97</text>
+  <rect x="836" y="147" width="54" height="20" rx="10" fill="#163024" stroke="#3fb950" stroke-opacity="0.6"/>
+  <text x="863" y="161" text-anchor="middle" class="speedup">2.33×</text>
+
+  <!-- Row 3: HEVC 1280x720 (664.85 vs 222.62 => 2.99x) -->
+  <text x="30" y="222" class="row-label">HEVC · 720p</text>
+  <text x="30" y="238" class="row-sub">1280×720</text>
+  <rect x="190" y="206" width="531.9" height="18" rx="4" fill="url(#bar-dxgi)"/>
+  <text x="730" y="219" class="val">664.85</text>
+  <rect x="190" y="228" width="178.1" height="15" rx="4" fill="#484f58"/>
+  <text x="377" y="240" class="val-muted">222.62</text>
+  <rect x="836" y="205" width="54" height="20" rx="10" fill="#163024" stroke="#3fb950" stroke-opacity="0.6"/>
+  <text x="863" y="219" text-anchor="middle" class="speedup">2.99×</text>
+
+  <!-- Row 4: HEVC 1920x1080 (398.05 vs 133.66 => 2.98x) -->
+  <text x="30" y="280" class="row-label">HEVC · 1080p</text>
+  <text x="30" y="296" class="row-sub">1920×1080</text>
+  <rect x="190" y="264" width="318.4" height="18" rx="4" fill="url(#bar-dxgi)"/>
+  <text x="517" y="277" class="val">398.05</text>
+  <rect x="190" y="286" width="106.9" height="15" rx="4" fill="#484f58"/>
+  <text x="305" y="298" class="val-muted">133.66</text>
+  <rect x="836" y="263" width="54" height="20" rx="10" fill="#163024" stroke="#3fb950" stroke-opacity="0.6"/>
+  <text x="863" y="277" text-anchor="middle" class="speedup">2.98×</text>
+
+  <!-- Footer -->
+  <text x="30" y="357" class="footer">Methodology (2026-12-27): Windows 11 x64, hidden window matching source size, VSync off, median of 3 × 300 frames (8-frame warmup).</text>
+  <text x="30" y="371" class="footer">All 24 runs passed BT.709 color probe (max channel delta ≤ 2). Measures host decode + present throughput, not phone capture FPS.</text>
+</svg>
