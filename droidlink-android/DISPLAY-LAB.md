@@ -1,4 +1,4 @@
-# DroidPane 0.4.0 Android 独立显示验证
+# DroidPane 0.4.1 Android 独立显示验证
 
 使用已授权设备和同一版本的主机、Agent。普通 Agent 和实验入口均要求 shell UID 2000。实验入口运行于 Android 12 及以上，独立虚拟显示的 `setRotation` 需要 Android 16 及以上。实验不安装 APK，不启动 Activity，不设置常亮、唤醒、解锁或主屏旋转。
 

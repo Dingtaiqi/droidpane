@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-27
+
+### Changed
+- Skip the redundant black clear when an opaque direct NV12 frame replaces the entire swap-chain backbuffer at native size. A crop, offset, border, scale change or upload fallback still clears the target.
+- Compare the visible aperture with the requested picture size for each decoder generation. This preserves the fast path for padded surfaces and rechecks window geometry during rotations, profile changes and DPI-aware tiling.
+- Refresh the Chinese reference with multi-display recording, adaptive audio, live profiles, layout persistence and JSON Lines telemetry.
+
+### Added
+- [Offline Windows GPU reconnect test](conformance/offline-reconnect/README.md) for H.264 and HEVC. It exercises video, launch and control channel recovery with synthetic frames and checks the final telemetry event against the viewer totals.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

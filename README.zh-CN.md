@@ -1,6 +1,6 @@
 [English](README.md) | **简体中文**
 
-# DroidPane 0.4.0
+# DroidPane 0.4.1
 
 面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。同一个 Windows 进程内的多个窗口共享 D3D11 设备，独立执行解码、呈现和交互。视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -217,7 +217,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 ## 原生窗口与性能复现
 
-全幅 NV12 直连帧会省去重复清屏，缩放和黑边场景继续清屏。不同显示器、窗口尺寸和 GPU 驱动的结果可能不同。请结合 `direct`、`upload`、`bgra` 和 `color_ok` 查看实际路径。[GPU 检查](GPU.md)列出双窗与逐像素复验方法，[断流回归](conformance/offline-reconnect/README.md)说明如何在不接触设备的情况下检查两个编码的重新连接。
+全幅、不透明、无裁切且大小与后缓冲区相同的 NV12 直连帧会省去重复清屏。每窗在旋转、档位切换和 DPI 重排后按当前尺寸判断。裁切、缩放、黑边和回退路径均保留清屏。不同显示器、窗口尺寸和 GPU 驱动的结果可能不同。请结合 `direct`、`upload`、`bgra` 和 `color_ok` 查看实际路径。[GPU 检查](GPU.md)列出双窗与逐像素复验方法，[断流回归](conformance/offline-reconnect/README.md)说明如何在不接触设备的情况下检查两个编码的重新连接。
 
 可直接使用 `droidpane-gui.exe`，或经 `droidlink.exe gui [options]` 启动。同一台机器使用相同帧数、尺寸和 VSync 设置比较。示例中的基准依赖 PATH 的 FFmpeg 在内存生成压缩流，播放手机画面走原生 MF 时无需 FFmpeg。
 
