@@ -108,6 +108,16 @@ impl Viewport {
     }
 }
 
+/// Keep the failure text at the start of the visible title, even when a
+/// narrow window elides its statistics.
+pub fn viewer_title(base: &str, recording_failed: Option<bool>) -> String {
+    match recording_failed {
+        Some(true) => format!("Recording failed · {base}"),
+        Some(false) => format!("REC · {base}"),
+        None => base.to_owned(),
+    }
+}
+
 /// Signed coordinates support monitors to the left of the primary screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
@@ -369,6 +379,17 @@ mod tests {
         let [q0, q1] = Viewport::pinch_pair(10, 10, 50, 50, 100, 100);
         assert_eq!(q0, (20, 20));
         assert_eq!(q1, (0, 0));
+    }
+
+    #[test]
+    fn failed_capture_replaces_the_recording_indicator() {
+        let base = "DroidPane · Display 3";
+        assert_eq!(viewer_title(base, None), base);
+        assert_eq!(viewer_title(base, Some(false)), format!("REC · {base}"));
+        assert_eq!(
+            viewer_title(base, Some(true)),
+            format!("Recording failed · {base}")
+        );
     }
 
     #[test]

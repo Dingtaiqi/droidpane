@@ -1157,6 +1157,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut hud = PerfHud::new(240);
         let start = Instant::now();
         let mut last_title = start;
+        let mut recording_failed = false;
         let mut recent = VecDeque::with_capacity(240);
         let mut bytes = 0u64;
         let mut sample = (start, 0u64);
@@ -1330,7 +1331,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             } else if window::take_capture() {
                 window::status("Waiting for the next frame");
             }
-            if last_title.elapsed() >= Duration::from_millis(200) {
+            let failed = opts.media.feed.as_ref().is_some_and(Feed::failed);
+            if failed != recording_failed || last_title.elapsed() >= Duration::from_millis(200) {
+                recording_failed = failed;
                 if sample.0.elapsed() >= Duration::from_millis(500) {
                     mbps = 8e-6 * (bytes.saturating_sub(sample.1)) as f64
                         / sample.0.elapsed().as_secs_f64();
@@ -1364,14 +1367,15 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     detail.push_str(" · ");
                     detail.push_str(&note);
                 }
-                if opts.media.feed.is_some() {
-                    detail.push_str(" · REC");
-                }
+                // The recording indicator belongs in the base title so
+                // Alt+I, upload progress and transient notices cannot hide it.
+                let title =
+                    super::layout::viewer_title(&base, opts.media.feed.as_ref().map(|_| failed));
                 let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(text) = progress {
-                    window::set_title(hwnd, &format!("{base} · {text}"), "");
+                    window::set_title(hwnd, &format!("{title} · {text}"), "");
                 } else {
-                    window::set_title(hwnd, &base, &detail);
+                    window::set_title(hwnd, &title, &detail);
                 }
                 last_title = Instant::now();
             }

@@ -29,7 +29,9 @@ struct Packet {
 #[derive(Default)]
 struct Limit {
     queued: AtomicUsize,
-    overflow: AtomicBool,
+    // Sticky across all feed clones. A worker error must be visible even if
+    // the stream never produces another access unit.
+    failed: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -39,9 +41,13 @@ pub struct Feed {
     limit: Arc<Limit>,
 }
 impl Feed {
+    pub fn failed(&self) -> bool {
+        self.limit.failed.load(Ordering::Acquire)
+    }
+
     fn send(&self, kind: Data, bytes: &[u8]) {
         let l = &self.limit;
-        if l.closed.load(Ordering::Acquire) || l.overflow.load(Ordering::Acquire) {
+        if l.closed.load(Ordering::Acquire) || self.failed() {
             return;
         }
         if l.queued
@@ -59,12 +65,14 @@ impl Feed {
         };
         if self.tx.try_send(Some(packet)).is_err() {
             l.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
-            self.fail();
+            if !l.closed.load(Ordering::Acquire) {
+                self.fail();
+            }
         }
     }
 
     fn fail(&self) {
-        if !self.limit.overflow.swap(true, Ordering::AcqRel) {
+        if !self.limit.failed.swap(true, Ordering::AcqRel) {
             eprintln!("Recording stopped: muxer failed or queue exceeded its bound");
         }
     }
@@ -122,12 +130,15 @@ impl Recording {
                     Data::Audio(pts) => muxer.audio(pts, &bytes).inspect(|()| audio += 1),
                 };
                 if let Err(e) = result {
+                    count.failed.store(true, Ordering::Release);
                     eprintln!("recording sample error: {e:#}");
                     error = Some(e);
                     break;
                 }
             }
-            let result = muxer.finish();
+            let result = muxer
+                .finish()
+                .inspect_err(|_| count.failed.store(true, Ordering::Release));
             if frames == 0 {
                 // create_new guarantees ownership. Never leave a misleading
                 // empty MP4 after an agent launch or permission failure.
@@ -139,7 +150,7 @@ impl Recording {
             result?;
             ensure!(frames > 0, "recording contains no decodable video");
             ensure!(
-                !count.overflow.load(Ordering::Acquire),
+                !count.failed.load(Ordering::Acquire),
                 "recording truncated (writer queue full)"
             );
             println!(
@@ -161,8 +172,10 @@ impl Recording {
         if let Some(job) = self.job.take() {
             self.feed.close();
             let _ = self.feed.tx.send(None);
-            job.join()
-                .map_err(|_| anyhow::anyhow!("recording thread panicked"))??;
+            job.join().map_err(|_| {
+                self.feed.limit.failed.store(true, Ordering::Release);
+                anyhow::anyhow!("recording thread panicked")
+            })??;
         }
         Ok(())
     }
@@ -192,11 +205,47 @@ mod tests {
         };
         feed.audio(0, &[0, 0, 0, 0]);
         feed.audio(1, &[1, 1, 1, 1]);
-        assert!(feed.limit.overflow.load(Ordering::Acquire));
+        assert!(feed.failed());
         assert_eq!(feed.limit.queued.load(Ordering::Acquire), 4);
         assert_eq!(rx.try_recv().unwrap().unwrap().bytes, [0; 4]);
         feed.audio(2, &[2; 4]);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_byte_reservation_marks_all_clones_without_blocking() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let feed = Feed {
+            tx,
+            limit: Arc::default(),
+        };
+        let reader = feed.clone();
+        feed.limit.queued.store(MAX_QUEUE, Ordering::Release);
+        feed.audio(0, &[0; 4]);
+        assert!(reader.failed());
+        assert_eq!(reader.limit.queued.load(Ordering::Acquire), MAX_QUEUE);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sample_failure_is_visible_before_finish_without_another_send() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.mp4", crate::session::unique()?));
+        let rec = Recording::create(&path, 0, 60)?;
+        let observer = rec.feed.clone();
+        assert!(!observer.failed());
+        rec.feed.audio(0, &[0; 4]); // Counted as an error by the real muxer.
+        let start = std::time::Instant::now();
+        while !observer.failed() && start.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(observer.failed(), "writer failure not propagated");
+        let error = rec.finish().unwrap_err().to_string();
+        assert!(
+            error.contains("10 ms stereo PCM16"),
+            "unexpected error: {error}"
+        );
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]
@@ -227,8 +276,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("{}.mp4", crate::session::unique()?));
         let rec = Recording::create(&path, 0, 60)?;
         assert!(Recording::create(&path, 0, 30).is_err());
+        let observer = rec.feed.clone();
         assert!(rec.finish().is_err());
+        assert!(observer.failed());
         assert!(!path.exists());
+        std::fs::write(&path, b"existing")?;
+        assert!(Recording::create(&path, 0, 60).is_err());
+        assert_eq!(std::fs::read(&path)?, b"existing");
+        std::fs::remove_file(path)?;
         Ok(())
     }
 }
