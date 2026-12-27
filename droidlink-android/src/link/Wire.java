@@ -7,7 +7,8 @@ final class Wire {
     static final int PING=1,PONG=2,ACK=3,ERROR=4,STREAM=5,VIDEO=6,END=7,TOUCH=8,
         PUSH=9,PULL=10,BLOCK=11,DIGEST=12,SET_CLIP=13,GET_CLIP=14,STAMP=15,DISPLAY=16,FILE_PUT=17,FILE_GET=18,PREFIX=19,PROCEED=20,LIVE_TOUCH=21,
         KEY=22,TEXT=23,COPY=24,CLIP_TEXT=25,REJECTED=26,SCROLL=27,PASTE=28,
-        VIDEO_CONFIG=29,CANCEL_TOUCH=30;
+        VIDEO_CONFIG=29,CANCEL_TOUCH=30,AUDIO=31,AUDIO_CONFIG=32,PCM=33,
+        BITRATE=34,BITRATE_STATUS=35,SCREEN_POWER=36;
     static final int CHUNK=256*1024, MAX=8*1024*1024;
     final DataInputStream in;
     final DataOutputStream out;
@@ -43,6 +44,9 @@ final class Wire {
             case STREAM: valid=n==24;break;
             case FILE_PUT: case FILE_GET: valid=n>=10 && n<=4105;break;
             case PROCEED: case LIVE_TOUCH: case COPY: case CANCEL_TOUCH: valid=n==0;break;
+            case AUDIO: valid=n==0;break;
+            case BITRATE: valid=n==4;break;
+            case SCREEN_POWER: valid=n==1;break;
             case KEY: valid=n==8;break;
             case TEXT: case PASTE: valid=n>0 && n<=CHUNK;break;
             case SCROLL: valid=n==16;break;

@@ -1,4 +1,5 @@
 //! DroidLink wire v1. All integers use network byte order.
+pub mod audio;
 pub mod controls;
 pub mod file;
 pub mod gop;
@@ -47,13 +48,19 @@ pub enum Kind {
     Paste,
     VideoConfig,
     CancelTouch,
+    Audio,
+    AudioConfig,
+    Pcm,
+    Bitrate,
+    BitrateStatus,
+    ScreenPower,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 30] = [
+        const KINDS: [Kind; 36] = [
             Ping,
             Pong,
             Ack,
@@ -84,6 +91,12 @@ impl TryFrom<u8> for Kind {
             Paste,
             VideoConfig,
             CancelTouch,
+            Audio,
+            AudioConfig,
+            Pcm,
+            Bitrate,
+            BitrateStatus,
+            ScreenPower,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -133,7 +146,11 @@ impl Header {
                 Key => n == 8,
                 Scroll => n == 16,
                 VideoConfig => n == 24,
-                Rejected => n == 4,
+                Rejected | Bitrate | BitrateStatus => n == 4,
+                ScreenPower => n == 1,
+                Audio => n == 0,
+                AudioConfig => n == 16,
+                Pcm => n == audio::PACKET_BYTES,
                 Text | ClipText | Paste => (1..=MAX_CLIP as usize).contains(&n),
             },
             "invalid {:?} length {n}",
@@ -230,7 +247,7 @@ mod tests {
         assert_eq!(Header::decode(&raw)?, (h, 0));
         assert!(h.encode(1).is_err());
         assert_eq!(Kind::try_from(21)?, Kind::LiveTouch);
-        assert!(Kind::try_from(31).is_err());
+        assert!(Kind::try_from(37).is_err());
         Ok(())
     }
     #[test]

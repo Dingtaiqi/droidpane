@@ -25,6 +25,10 @@ pub enum Command {
         horizontal: i32,
     },
     CancelTouch,
+    /// Release (on) or request (off) the default display power override.
+    ScreenPower {
+        on: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +61,7 @@ impl Command {
             Self::Copy => write(Kind::Copy).send(w, &[]),
             Self::Paste(s) => write(Kind::Paste).send(w, text(s)?),
             Self::Text(s) => write(Kind::Text).send(w, text(s)?),
+            Self::ScreenPower { on } => write(Kind::ScreenPower).send(w, &[u8::from(*on)]),
             Self::CancelTouch => write(Kind::CancelTouch).send(w, &[]),
             Self::Scroll {
                 x,
@@ -124,6 +129,12 @@ mod tests {
             (28, Kind::Paste, 1),
             (29, Kind::VideoConfig, 24),
             (30, Kind::CancelTouch, 0),
+            (31, Kind::Audio, 0),
+            (32, Kind::AudioConfig, 16),
+            (33, Kind::Pcm, crate::audio::PACKET_BYTES),
+            (34, Kind::Bitrate, 4),
+            (35, Kind::BitrateStatus, 4),
+            (36, Kind::ScreenPower, 1),
         ] {
             let h = Header::new(k, 17, 1);
             assert_eq!(Kind::try_from(i)?, k);

@@ -35,7 +35,8 @@ public final class DisplayLab {
     static final int[] COLORS={Color.BLACK,Color.WHITE,Color.RED,Color.GREEN,Color.BLUE,0xff808080};
     private final Handler ui=new Handler(Looper.getMainLooper());
     private final String name;
-    private final boolean codecBars;
+    private final boolean codecBars,fixed;
+    private final int width,height;
     private final int duration;
     private VirtualDisplay screen;
     private ImageReader sink;
@@ -49,7 +50,10 @@ public final class DisplayLab {
     private String step="context";
     private Screens.Mode last;
 
-    private DisplayLab(String socket,int seconds,boolean codecBars){
+    private DisplayLab(String socket,int seconds,boolean codecBars,String size){
+        fixed=size!=null;
+        width=fixed?Integer.parseInt(size.substring(0,size.indexOf('x'))):WIDTH;
+        height=fixed?Integer.parseInt(size.substring(size.indexOf('x')+1)):HEIGHT;
         this.codecBars=codecBars;
         name=codecBars?Screens.codecName(socket):Screens.LAB_PREFIX+socket;
         duration=seconds*1000;
@@ -110,7 +114,7 @@ public final class DisplayLab {
         Context shell=shellContext();
         DisplayManager dm=shell.getSystemService(DisplayManager.class);
         step="create";
-        sink=reader(WIDTH,HEIGHT);
+        sink=reader(width,height);
         // PUBLIC and AUTO_MIRROR are deliberately absent. A missing presentation
         // can only produce a blank sink. Do not opt out of the user's lock state.
         int flags=DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
@@ -118,12 +122,12 @@ public final class DisplayLab {
                 |flag(DisplayManager.class,"VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH");
         int focus=codecBars?0:focusFlags(shell);
         if(focus!=0){
-            try {screen=dm.createVirtualDisplay(name,WIDTH,HEIGHT,DPI,sink.getSurface(),flags|focus);}
+            try {screen=dm.createVirtualDisplay(name,width,height,DPI,sink.getSurface(),flags|focus);}
             catch(SecurityException | IllegalArgumentException denied){log("LAB_LIMIT capability=focus");}
         }
         if(screen==null){
             focus=0;
-            screen=dm.createVirtualDisplay(name,WIDTH,HEIGHT,DPI,sink.getSurface(),flags);
+            screen=dm.createVirtualDisplay(name,width,height,DPI,sink.getSurface(),flags);
         }
         check(screen!=null,"no private display");
         step="identity";
@@ -261,7 +265,7 @@ public final class DisplayLab {
                     && name.equals(screen.getDisplay().getName()),"display lost");
             if(!codecBars)bars.invalidate();
             if(start!=0 && elapsed()>=duration){finish("ok");return;}
-            if(start!=0 && phase<3 && elapsed()>=(phase+1)*duration/4)request(phase+1);
+            if(!fixed && start!=0 && phase<3 && elapsed()>=(phase+1)*duration/4)request(phase+1);
             if(codecBars || verified>0 && bars.isAttachedToWindow() && bars.getDisplay().getDisplayId()==display){
                 Screens.Mode mode=displays.source(display);
                 check(mode!=null,"missing display metadata");
@@ -339,7 +343,10 @@ public final class DisplayLab {
 
     public static void main(String[] args) throws Exception {
         check(android.os.Process.myUid()==2000,"shell UID required");
-        boolean codecBars=args.length==3 && args[2].equals("--codec-bars");
+        boolean codecBars=(args.length==3 || args.length==4) && args[2].equals("--codec-bars");
+        String size=args.length==4?args[3]:null;
+        check(size==null || size.matches("1280x720|720x1280|1920x1080|1080x1920"),
+                "expected fixed 720p or 1080p geometry");
         check((args.length==2 || codecBars) && args[0].matches("dl-[0-9a-f]{32}"),"invalid lab name");
         String socket=args[0];
         Runtime.getRuntime().addShutdownHook(new Thread(()->Agent.cleanup(socket)));
@@ -353,7 +360,7 @@ public final class DisplayLab {
         int seconds=Integer.parseInt(args[1]);
         check(seconds>=4 && seconds<=52 && Build.VERSION.SDK_INT>=31,"expected 4..52 seconds, Android 12+");
         if(Looper.getMainLooper()==null)Looper.prepareMainLooper();
-        DisplayLab lab=new DisplayLab(socket,seconds,codecBars);
+        DisplayLab lab=new DisplayLab(socket,seconds,codecBars,size);
         try {lab.create();Looper.loop();}
         catch(Throwable failure){lab.fail(failure);}
         finally {Agent.cleanup(socket);}
