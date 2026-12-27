@@ -25,6 +25,11 @@ final class Controls {
     private static void reject(Wire w,Frame f,int id) throws IOException {
         w.send(REJECTED,0,f.display,f.seq,0,ByteBuffer.allocate(4).putInt(id).array(),4);
     }
+    static boolean neutral(int code,int meta){return code>=19 && code<=22 && meta==0;}
+    static boolean wheel(int x,int y,int v,int h){
+        return x>=0 && x<65536 && y>=0 && y<65536 && (v!=0 || h!=0)
+                && v>=-32768 && v<=32768 && h>=-32768 && h<=32768;
+    }
     void apply(Wire wire,Frame f) throws IOException {
         f.expect(f.type,display,next);
         check(f.us==0,"input timestamp must be zero");
@@ -39,8 +44,7 @@ final class Controls {
                 break;
             case SCROLL:
                 x=data.getInt();y=data.getInt();v=data.getInt();h=data.getInt();
-                check(x>=0 && x<65536 && y>=0 && y<65536 && (v!=0 || h!=0)
-                    && v>=-32768 && v<=32768 && h>=-32768 && h<=32768,"invalid wheel");
+                check(wheel(x,y,v,h),"invalid wheel");
                 break;
             case TEXT: case PASTE:
                 text=StandardCharsets.UTF_8.newDecoder().decode(data).toString();
@@ -52,7 +56,7 @@ final class Controls {
         // Lab windows only consume unmodified DPAD directions and wheel events.
         // Keep rejected requests synchronized without reaching Android services.
         if(lab && f.type!=SCROLL && f.type!=CANCEL_TOUCH &&
-                !(f.type==KEY && code>=19 && code<=22 && meta==0)){
+                !(f.type==KEY && neutral(code,meta))){
             reject(wire,f,f.type==KEY?2:1);
             return;
         }

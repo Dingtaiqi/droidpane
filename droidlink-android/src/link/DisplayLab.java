@@ -140,7 +140,18 @@ public final class DisplayLab {
         if(codecBars){
             step="metadata";
             displays.requireCodecLab(display,name);
-            channel=new LabChannel(name,display);
+            // A detached View consumes only synthetic lab events. No window
+            // registration, requestFocus or system input injection is needed.
+            try {
+                initWindowRuntime();
+                Context localContext=shell.createDisplayContext(d);
+                check(localContext.getDisplay().getDisplayId()==display,"display context redirected");
+                new Input.Binding();
+                bars=new Bars(localContext);
+            } catch(Exception unavailable){
+                log("LAB_LIMIT capability=local_input class="+unavailable.getClass().getName());
+            }
+            channel=new LabChannel(name,display,ui,bars);
             ui.post(this::tick);
             return;
         }
@@ -258,10 +269,12 @@ public final class DisplayLab {
                     boolean initial=last==null;
                     if(initial)start=SystemClock.elapsedRealtime();
                     last=mode;
+                    boolean local=codecBars && bars!=null;
                     log((initial?"LAB_READY":"LAB_STATE")+" display="+display+" width="+mode.width
                             +" height="+mode.height+" rotation="+mode.rotation+" name="+name
                             +" source="+(codecBars?"codec-bars":"window")
-                            +" keys="+(ownFocus && bars.hasWindowFocus()?1:0)+" scroll="+(ownFocus?1:0)
+                            +" LAB_LOCAL_INPUT="+local+" keys="+(local || ownFocus && bars.hasWindowFocus()?1:0)
+                            +" scroll="+(local || ownFocus?1:0)
                             +" phase="+phase+" elapsedMs="+elapsed());
                     step="running";
                 }
@@ -316,7 +329,8 @@ public final class DisplayLab {
         try {if(sink!=null)sink.close();}
         catch(RuntimeException failure){result="sink_cleanup";}
         log("LAB_RESULT display="+display+" status="+result+" elapsedMs="+elapsed()
-                +" source="+(codecBars?"codec-bars":"window")+" frames="+frames+" verified="+verified
+                +" source="+(codecBars?"codec-bars":"window")+" LAB_LOCAL_INPUT="+(codecBars && bars!=null)
+                +" frames="+frames+" verified="+verified
                 +" keyDown="+(bars==null?0:bars.keyDown)
                 +" keyUp="+(bars==null?0:bars.keyUp)+" scroll="+(bars==null?0:bars.scroll)
                 +" touch="+(bars==null?0:bars.touch));

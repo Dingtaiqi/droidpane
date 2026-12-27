@@ -6,7 +6,19 @@ import java.lang.reflect.Method;
 import static link.Wire.*;
 
 final class Input implements Controls.Target {
-    private final Method inject, target, eventDisplay;
+    private final Method inject;
+    private final Binding binding;
+    static final class Binding {
+        private final Method target,eventDisplay;
+        Binding() throws ReflectiveOperationException {
+            target=InputEvent.class.getMethod("setDisplayId",int.class);
+            eventDisplay=InputEvent.class.getMethod("getDisplayId");
+        }
+        void bind(InputEvent event,int display) throws Exception {
+            target.invoke(event,display);
+            check((Integer)eventDisplay.invoke(event)==display,"input display redirection");
+        }
+    }
     private final Screens.Reader reader;
     private final Screens.Mode initial;
     private final int boundDisplay;
@@ -19,16 +31,22 @@ final class Input implements Controls.Target {
         reader=new Screens.Reader();
         initial=reader.source(display);
         check(initial!=null,"input display unavailable");
+        binding=new Binding();
+        if(initial.codecBars()){
+            reader.requireCodecLab(display,initial.name);
+            LabChannel.verify(initial.name,display);
+            manager=null;
+            inject=null;
+            return;
+        }
         Class<?> c;
         try { c=Class.forName("android.hardware.input.InputManagerGlobal"); }
         catch(ClassNotFoundException e) { c=Class.forName("android.hardware.input.InputManager"); }
         manager=c.getMethod("getInstance").invoke(null);
         inject=c.getMethod("injectInputEvent",InputEvent.class,int.class);
-        target=InputEvent.class.getMethod("setDisplayId",int.class);
-        eventDisplay=InputEvent.class.getMethod("getDisplayId");
     }
     private void verify(int display) throws Exception {
-        check(!initial.codecBars() && boundDisplay==display && initial.sameSource(reader.source(display)),
+        check(boundDisplay==display && initial.sameSource(reader.source(display)),
                 "input display changed or disabled");
     }
     private void dispatch(Gesture g,int display,boolean paced) throws Exception {
@@ -80,20 +98,27 @@ final class Input implements Controls.Target {
     }
     private void event(InputEvent e,int display) throws Exception {
         verify(display);
-        target.invoke(e,display);
-        check((Integer)eventDisplay.invoke(e)==display,"input display redirection");
+        binding.bind(e,display);
+        if(initial.codecBars()){
+            LabChannel.send(initial.name,display,e);
+            return;
+        }
         check(Boolean.TRUE.equals(inject.invoke(manager,e,1)),"input rejected");
     }
 
-    @Override public void key(int display,int code,int meta) throws Exception {
+    static KeyEvent keyEvent(int action,int code,int meta){
         long t=SystemClock.uptimeMillis();
-        KeyEvent downEvent=new KeyEvent(t,t,KeyEvent.ACTION_DOWN,code,0,meta,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,0,0,InputDevice.SOURCE_KEYBOARD);
+        return new KeyEvent(t,t,action,code,0,meta,KeyCharacterMap.VIRTUAL_KEYBOARD,0,0,
+                InputDevice.SOURCE_KEYBOARD);
+    }
+    @Override public void key(int display,int code,int meta) throws Exception {
+        KeyEvent downEvent=keyEvent(KeyEvent.ACTION_DOWN,code,meta);
         event(downEvent,display);
         event(KeyEvent.changeAction(downEvent,KeyEvent.ACTION_UP),display);
     }
 
     @Override public void text(int display,String s,boolean paste) throws Exception {
+        check(!initial.lab(),"lab text disabled");
         // Simple typing must never change the clipboard as a side effect of
         // a missing keyboard mapping. Deliver an IME commit or paste atomically.
         if(!paste && s.chars().allMatch(c->c>=32 && c<127)){
@@ -112,6 +137,7 @@ final class Input implements Controls.Target {
     }
 
     @Override public String copy(int display) throws Exception {
+        check(!initial.lab(),"lab clipboard disabled");
         verify(display);
         long before=Data.clipTimestamp();
         key(display,KeyEvent.KEYCODE_COPY,0);
@@ -127,7 +153,7 @@ final class Input implements Controls.Target {
         throw new java.io.IOException("clipboard unavailable or unchanged");
     }
 
-    @Override public void scroll(int display,int x,int y,int v,int h) throws Exception {
+    static MotionEvent scrollEvent(int x,int y,int v,int h){
         MotionEvent.PointerProperties p=new MotionEvent.PointerProperties();
         p.id=0;p.toolType=MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords c=new MotionEvent.PointerCoords();
@@ -135,9 +161,12 @@ final class Input implements Controls.Target {
         c.setAxisValue(MotionEvent.AXIS_VSCROLL,v/120f);
         c.setAxisValue(MotionEvent.AXIS_HSCROLL,h/120f);
         long t=SystemClock.uptimeMillis();
-        MotionEvent e=MotionEvent.obtain(t,t,MotionEvent.ACTION_SCROLL,1,
+        return MotionEvent.obtain(t,t,MotionEvent.ACTION_SCROLL,1,
             new MotionEvent.PointerProperties[]{p},new MotionEvent.PointerCoords[]{c},0,0,
             1,1,KeyCharacterMap.VIRTUAL_KEYBOARD,0,InputDevice.SOURCE_MOUSE,0);
+    }
+    @Override public void scroll(int display,int x,int y,int v,int h) throws Exception {
+        MotionEvent e=scrollEvent(x,y,v,h);
         try {event(e,display);} finally {e.recycle();}
     }
     @Override public void cancel() throws Exception {
