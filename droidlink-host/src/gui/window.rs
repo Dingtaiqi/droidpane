@@ -940,3 +940,81 @@ fn refresh() {
         _ => {}
     }
 }
+
+/// Exercise monitor enumeration and the owner-thread reflow on the hidden
+/// self-test HWND. No foreground input, window enumeration or activation.
+pub fn check_placement(hwnd: HWND) -> Result<()> {
+    let screens = monitors()?;
+    let group = super::tiling::Group::new(&[17, 23], screens.clone(), None)?;
+    let pane = group.pane(0);
+    let rect = || -> Result<Bounds> {
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut r)?;
+        }
+        Ok(bounds(r))
+    };
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "expected hidden layout probe"
+    );
+    state(|s| {
+        s.owner = Some(hwnd);
+        s.pane = Some(pane.clone());
+        s.revision = 0;
+    });
+    refresh();
+    let automatic = pane.cell().ok_or_else(|| anyhow::anyhow!("missing tile"))?;
+    let displayed = rect()?;
+    let a = automatic.area;
+    ensure!(
+        displayed.x >= a.x
+            && displayed.y >= a.y
+            && displayed.x + displayed.w <= a.x + a.w
+            && displayed.y + displayed.h <= a.y + a.h,
+        "owner outside work area"
+    );
+    unsafe {
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+    }
+    let work = screens[0].work;
+    let fixed = Bounds {
+        x: work.x + 24,
+        y: work.y + 24,
+        w: work.w / 4,
+        h: work.h / 4,
+    };
+    place(hwnd, fixed);
+    unsafe {
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+    }
+    let fixed = rect()?;
+    lab_key(hwnd, 0x54)?;
+    refresh();
+    ensure!(
+        rect()? == fixed && pane.cell().is_some_and(|c| c.manual),
+        "reflow moved a manual window"
+    );
+    lab_key(hwnd, 0x4e)?;
+    refresh();
+    ensure!(rect()? == fixed, "monitor rotation moved a manual window");
+    state(|s| {
+        s.tile = true;
+        s.release = true;
+    });
+    refresh();
+    ensure!(
+        pane.cell().is_some_and(|c| !c.manual),
+        "failed to release pinned placement"
+    );
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "layout probe shown"
+    );
+    crate::report!(
+        "PASS hidden-layout monitors={} primary_dpi={} retile=true preserved=true release=true",
+        screens.len(),
+        screens[0].dpi
+    );
+    Ok(())
+}

@@ -52,6 +52,7 @@ struct Shared {
     video: Mutex<Option<(u64, Instant)>>,
     adaptive: bool,
     anchor: Mutex<Option<Anchor>>,
+    lead_us: AtomicU64,
     jitter_us: AtomicU64,
     target_us: AtomicU64,
     av_abs_mean_us: AtomicU64,
@@ -79,6 +80,7 @@ impl Output {
             video: Mutex::default(),
             adaptive,
             anchor: Mutex::default(),
+            lead_us: AtomicU64::new(0),
             jitter_us: AtomicU64::new(0),
             target_us: AtomicU64::new(0),
             av_abs_mean_us: AtomicU64::new(0),
@@ -153,7 +155,9 @@ impl Output {
             .try_lock()
             .ok()
             .and_then(|a| *a)
-            .map_or(now, |a| a.deadline(pts, now))
+            .map_or(now, |a| {
+                a.deadline(pts, now, self.state.lead_us.load(Ordering::Relaxed))
+            })
     }
     pub fn metrics(&self) -> [u64; 5] {
         let s = &self.state;
@@ -167,8 +171,18 @@ impl Output {
         .map(|x| x.load(Ordering::Relaxed))
     }
     pub fn present(&self, pts_us: u64) {
+        let now = Instant::now();
         if let Ok(mut stamp) = self.state.video.try_lock() {
-            *stamp = Some((pts_us, Instant::now()));
+            *stamp = Some((pts_us, now));
+        }
+        if self.state.adaptive
+            && let Ok(anchor) = self.state.anchor.try_lock()
+            && let Some(a) = *anchor
+        {
+            let lead = self.state.lead_us.load(Ordering::Relaxed);
+            self.state
+                .lead_us
+                .store(a.adjust_lead(pts_us, now, lead), Ordering::Relaxed);
         }
     }
 
@@ -590,7 +604,7 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
             "audio_render backend=wasapi-event events={} packets={} played_frames={} underruns={} engine_empty={} final_target_frames={} ",
             "missing_frames={} rebuffer_frames={} dropped_packets={} writer_overflow={} late_drop={} pending_packets={} ",
             "e2e_basis=capture_to_endpoint_padding e2e_samples={} e2e_mean_us={} e2e_p50_ms={} e2e_p95_ms={} e2e_p99_ms={} ",
-            "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={} audio_mode={} jitter_p95_us={} source_target_us={}"
+            "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={} audio_mode={} jitter_p95_us={} source_target_us={} present_lead_us={}"
         ),
         s.events,
         s.received,
@@ -618,7 +632,8 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
         state.muted.load(Ordering::Relaxed),
         if state.adaptive { "adaptive" } else { "legacy" },
         state.jitter_us.load(Ordering::Relaxed),
-        state.target_us.load(Ordering::Relaxed)
+        state.target_us.load(Ordering::Relaxed),
+        state.lead_us.load(Ordering::Relaxed)
     );
     result
 }

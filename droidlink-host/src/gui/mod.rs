@@ -247,7 +247,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "--no-abr" => o.adaptive = Some(false),
                     "--abr" => o.adaptive = Some(true),
                     "--audio" => o.audio = true,
-                    "--no-audio" => o.audio = false,
+                    "--no-audio" => {
+                        o.audio = false;
+                        o.audio_mode = None;
+                    }
                     "--audio-mode" => {
                         ensure!(o.audio_mode.is_none(), "choose one audio mode");
                         i += 1;
@@ -832,6 +835,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     renderer.path()
                 );
                 if idx == 2 {
+                    window::check_placement(hwnd)?;
                     break;
                 }
             } else {
@@ -1329,6 +1333,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut schedule = Schedule::default();
         let mut switch_step = 0;
         let mut saw_economy = false;
+        let mut saw_balanced = false;
+        let mut switch_at = None;
         let mut saw_restart = false;
         let mut saw_stop = false;
         let mut recent = VecDeque::with_capacity(240);
@@ -1376,10 +1382,13 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             opts.media.audio_keys();
             if opts.lab_switch
                 && index == 0
-                && switch_step < 4
-                && start.elapsed().as_secs() >= 2 + 2 * switch_step
+                && switch_step < 5
+                && probes > 0
+                && active.is_some()
+                && switch_at.is_none_or(|at| Instant::now() >= at)
             {
-                let key = [0x31, 0x52, 0x33, 0x52][switch_step as usize];
+                let key = [0x31, 0x52, 0x32, 0x33, 0x52][switch_step];
+                switch_at = Some(Instant::now() + Duration::from_millis(1500));
                 window::lab_key(hwnd, key)?;
                 switch_step += 1;
             }
@@ -1555,8 +1564,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             let profile_changed = previous_profile != current;
             if opts.lab_switch && index == 0 {
                 saw_economy |= current.0 == 1;
+                saw_balanced |= current.0 == 2;
                 saw_stop |= switch_step >= 2 && state == RecordState::Idle;
-                saw_restart |= switch_step == 4 && state == RecordState::Active;
+                saw_restart |= switch_step == 5 && state == RecordState::Active;
             }
             if profile_changed {
                 if current.1 != 0 {
@@ -1683,14 +1693,15 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         if opts.lab_switch && index == 0 {
             ensure!(
                 saw_economy
+                    && saw_balanced
                     && profile.current() == 3
-                    && generations >= 3
+                    && generations >= 4
                     && saw_stop
                     && saw_restart,
                 "profile or recording transition missing"
             );
             crate::report!(
-                "lab_switch profile=1,3 stopped=true restarted=true generations={generations}"
+                "lab_switch profile=1,2,3 stopped=true restarted=true generations={generations}"
             );
         }
         crate::report!(
@@ -1728,7 +1739,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             );
             ensure!(
                 (if opts.lab_switch && index == 0 {
-                    probes >= 3
+                    probes >= 4
                 } else if opts.lab_fixed {
                     probes == 1
                 } else {

@@ -207,10 +207,10 @@ impl Plan {
         }
     }
 
-    fn restore(&mut self, path: &Path) -> Result<()> {
+    fn restore(&mut self, path: &Path) -> Result<Option<Arc<str>>> {
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let mut data = String::new();
@@ -263,12 +263,13 @@ impl Plan {
                 manual: true,
             });
         }
-        Ok(())
+        Ok(Some(data.into()))
     }
 }
 
 #[derive(Clone)]
 pub struct Group {
+    original: Option<Arc<str>>,
     inner: Arc<Mutex<Plan>>,
     revision: Arc<AtomicU64>,
     path: Option<PathBuf>,
@@ -295,11 +296,13 @@ impl Group {
                 })
                 .collect(),
         };
-        if let Some(path) = &path {
-            plan.restore(path)?;
-        }
+        let original = match &path {
+            Some(path) => plan.restore(path)?,
+            None => None,
+        };
         plan.compute();
         Ok(Self {
+            original,
             inner: Arc::new(Mutex::new(plan)),
             revision: Arc::new(AtomicU64::new(1)),
             path,
@@ -330,7 +333,20 @@ impl Group {
             file.write_all(data.as_bytes())?;
             file.sync_data()?;
             drop(file);
-            fs::rename(&temp, path)?;
+            if let Some(original) = &self.original {
+                let mut current = String::new();
+                File::open(path)?.take(8193).read_to_string(&mut current)?;
+                ensure!(
+                    current == original.as_ref(),
+                    "layout changed during session"
+                );
+                fs::rename(&temp, path)?;
+            } else {
+                // Another output (including telemetry) may have created
+                // the path while the viewer was open. Never replace it.
+                fs::hard_link(&temp, path)?;
+                fs::remove_file(&temp)?;
+            }
             Ok(())
         })()
         .inspect_err(|_| {
@@ -484,6 +500,8 @@ mod tests {
         next.pane(0).retile(vec![screens()[1]], false, false);
         assert!(!next.pane(0).cell().unwrap().manual);
         fs::write(&path, b"unrelated file")?;
+        assert!(next.save().is_err());
+        assert!(g.save().is_err());
         assert!(Group::new(&[4], screens(), Some(path.clone())).is_err());
         assert_eq!(fs::read(&path)?, b"unrelated file");
         fs::remove_file(path)?;

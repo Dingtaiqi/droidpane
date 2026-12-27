@@ -685,7 +685,7 @@ mod tests {
             assert!(mixer.anchor.is_some());
             let servo = mixer.servo.unwrap();
             assert!((9_000..=12_000).contains(&servo.jitter_us));
-            assert!((30_000..=36_000).contains(&servo.target_us));
+            assert!((27_000..=32_000).contains(&servo.target_us));
         }
     }
     #[test]

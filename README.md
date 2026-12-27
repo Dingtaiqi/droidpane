@@ -1,4 +1,4 @@
-# DroidPane 0.3.0
+# DroidPane 0.4.0
 
 面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。同一个 Windows 进程内的多个窗口共享 D3D11 设备，独立执行解码、呈现和交互。视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -16,17 +16,23 @@
 
 ### 多屏、音频与录像
 
-先用 `displays` 查询实际显示编号。下面假设设备上已有显示 0 和 2。首条命令共用一个播放混音，第二条命令只录制显示 2。
+先用 `displays` 查询实际显示编号。下面假设设备上已有显示 0 和 2。多窗共用一个音频回放会话，每窗可以独立开始和结束录像。
 
 ```powershell
 .\droidpane-gui.exe --displays 0,2 --audio --volume 65 --codec h264
 .\droidpane-gui.exe --display 2 --record take.mp4 --codec hevc --audio
 .\droidlink.exe --display 2 stream-bench --seconds 12 --record test.mp4 --audio
+.\droidpane-gui.exe --displays 0,2 --audio-mode adaptive --record-dir takes --record-format fmp4 --telemetry session.jsonl --layout panes.layout
 ```
 
-* `--display N` 与 `--displays A,B` 二选一。每个 ID 必须唯一，最多 16 个。可见窗口按当前工作区平铺，每窗独立维护旋转、视口、输入队列、剪贴板请求和标题统计。关闭单窗只终止该窗的会话。控制台 Ctrl+C 同时停止整个进程。窗口内 Ctrl+C 仍表示复制。
-* 音频默认关闭。`--audio` 请求设备允许复制的媒体和游戏等播放流，无需麦克风。`--volume 0..200` 或 `--mute` 也启用音频。主机用 WASAPI 共享模式的音频事件取数，缩放和静音仅作用于本地播放。日志中 `e2e_p50_ms` 等字段是到音频端点排队位置的估算，未测量扬声器出声时间。禁止捕获的内容可能静音。Android 权限或 Windows 播放端不可用时会提示，视频可继续。CLI 的 `stream` 和 `stream-bench` 仅在指定 `--record` 时接受 `--audio`，不在后台播放。
-* `--record FILE.mp4` 新建文件，已存在则拒绝。多窗时仅录制列表中的第一屏，关闭该窗会完成索引。视频取自进入解码器前的 H.264 或 HEVC 访问单元，录入启用且可用的原始立体声 PCM。音频覆盖设备可采集的系统播放，范围不限于所选显示。播放器需识别相应编码和 `ipcm` 封装。单个 PCM 轨最长约 24 小时 51 分钟。正常关闭或控制台 Ctrl+C 后等待 `mp4 finalized=true`。录制中途失败时，标题会显示 `Recording failed`。强杀、断电及磁盘写入失败无法保证可恢复。
+* `--display N` 与 `--displays A,B` 二选一。每个 ID 必须唯一，最多 16 个。可见窗口按显示器和各自的可用工作区平铺，每窗独立维护旋转、视口、输入队列、剪贴板请求和标题统计。关闭单窗只终止该窗的会话。控制台 Ctrl+C 同时停止整个进程。窗口内 Ctrl+C 仍表示复制。
+* 音频默认关闭。`--audio` 请求设备允许复制的媒体和游戏等播放流，无需麦克风。`--volume 0..200` 或 `--mute` 也启用音频。主机用 WASAPI 共享模式的音频事件取数，缩放和静音仅作用于本地播放。日志中 `e2e_p50_ms` 等字段是到音频端点排队位置的估算，未测量扬声器出声时间。禁止捕获的内容可能静音。Android 权限或 Windows 播放端不可用时会提示，视频可继续。CLI 的 `stream` 和 `stream-bench` 仅在指定 `--record` 或 `--record-dir` 时接受 `--audio`，不在后台播放。
+* `--audio-mode adaptive` 启用音频，按到包抖动 P95 调整播放目标，用 WASAPI 已排队的音频时间调度画面。内嵌 Agent 启用音频后默认使用此模式。需要尽快看到操作结果时可用 `--audio-mode legacy`，它使用旧采集和缓冲策略，画面不等待音频。外部 JAR 默认使用 legacy。
+* `--record FILE.mp4` 沿用原有语义，只在首窗启动录制。`--record-dir DIR` 为每块显示新建独立的 `display-ID-dl-随机值.mp4`，两个选项互斥。Alt+R 仅切换当前窗口，等待下个 IDR 才开始写入可解码视频。后续片段使用新名称，优先放到指定目录或首个录像文件的目录，否则放到工作目录。录制不会覆盖已有文件。
+* `--record-format mp4` 是默认格式，正常结束时写完整索引。需要应对进程中断可选 `--record-format fmp4`，通常每约 0.5 秒提交一次分片。已提交前缀可连续解码，中断时最后一个未提交分片可能丢失。首片提交前、介质损坏和设备未兑现同步写入时无恢复保证。分片使用 `avc3` 或 `hev1`，播放器还须支持录制中的尺寸变化。
+* 视频取自进入解码器前的压缩访问单元。若启用音频，每个文件写入共用的设备混音，范围不限于当前显示。静音和本地音量不影响原始 PCM。播放器需支持 `ipcm`，48 kHz 单轨约 24 小时 51 分钟达到采样上限。分片录制开启音频后会预留音轨，采集不可用时可能没有音频样本。正常退出会等待 `mp4 finalized=true`。失败时标题显示 `Recording failed`，其他窗口继续。
+* `--layout FILE` 在正常退出时保存手动放置的窗口。重启时按 Android 显示编号恢复并按当前 DPI 缩放，在已移除的显示器上的位置会重新安排。使用专属文件，已有的非布局文件会被拒绝。Alt+T 保留手动位置，Alt+Shift+T 让当前窗口重新参加平铺。剩余区域放不下时会提示。
+* `--telemetry FILE` 将实时窗口事件按 JSON Lines 写入新文件，`--telemetry -` 将 JSON 输出到标准输出，同时把普通诊断转到标准错误。约每 500 ms 一次采样，另记录录制、档位和关闭事件。各行含 `schema=1`、`display`、`elapsed_ms`、`frames`、`fps_milli`、`video_kbps`、`mailbox_drops`、`sync_skipped`、`generation`、`profile`、`rejected_profile`、`recording`、`audio_mode` 和设备共用的 `audio` 统计。录制状态为 `idle`、`waiting_idr`、`recording`、`finalizing` 或 `failed`。同一进程的多窗音频计数不能相加。
 * 默认对内嵌 Agent 启用自适应码率。`--bitrate` 设置上限。窗口积压、邮箱覆盖和往返时间持续升高时逐步降码率，负载恢复后逐步回升。`--no-abr` 固定码率便于对照。外部 `--jar` 需与宿主配套，可用 `--abr` 显式开启反馈。
 * 息屏只对默认显示 0 请求系统面板覆盖，不执行锁屏、休眠或唤醒。再次按 Alt+O 释放请求，断连时 Agent 尝试恢复。系统拒绝时保留当前状态并显示提示。
 
@@ -43,6 +49,9 @@
 | Alt+S | 按最后成功呈现的源图尺寸写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
 | Alt+M、Alt+加号、Alt+减号 | 本地静音或恢复，每次调节 5 个百分点。系统主音量和录音增益保持不变 |
 | Alt+O | 申请息屏或恢复默认显示。仅在当前设备允许时生效 |
+| Alt+R | 启停本窗录制，等待首个 IDR、收尾和故障均在标题中显示 |
+| Alt+1、Alt+2、Alt+3 | 切换本屏的节省、均衡和原始档。按启动上限分别取 1/2、3/4、原始尺寸，最多 30、45、原始帧率，码率上限分别取 1/3、2/3、原值。仅内嵌 Agent 实时模式可用 |
+| Alt+T、Alt+N、Alt+Shift+T | 重排自动窗口、将自动分配轮换至下一显示器、释放当前窗口手动位置并重排 |
 | Alt+I | 切换标题栏的帧率、码率、解码与呈现模式、延迟和丢帧统计 |
 
 剪贴板同步不后台轮询。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
@@ -197,6 +206,10 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 34 BITRATE | u32，目标 bps。每个视频连接的命令序号从 1 递增 |
 | 35 BITRATE_STATUS | 同序号、同显示，u32 为被接受的 bps，0 表示拒绝 |
 | 36 SCREEN_POWER | 在 LIVE_TOUCH 会话中发一个字节，0 申请关闭面板，1 释放覆盖 |
+| 37 PROFILE | 视频连接内四个大端 u32，宽、高、帧率和码率上限。序号独立，从 1 递增并跳过 0 |
+| 38 PROFILE_STATUS | 成功时回显原 16 字节，拒绝时 16 字节全零。同屏同序号，成功后新 VIDEO_CONFIG 先于媒体 |
+| 39 ADAPTIVE_AUDIO | 空载荷，在独立音频连接请求自适应批处理，继续使用 32 和 33 返回格式与样本 |
+| 40 LAB_AUDIO | 仅绑定私屏的音频连接。大端 u32，0 为 legacy，1 为 adaptive。只允许 shell 混音，返回静音 PCM 与实际时间戳 |
 
 输入请求序号从 1 递增，跳过 0。ACK、拒绝和文本回复均须匹配请求的显示编号与序号。握手和一组手势结束的 ACK 仍用 0。生产宿主与 Agent 必须配套更新。
 
@@ -242,9 +255,13 @@ ffprobe -v error -show_entries format=duration:stream=codec_name,width,height,co
 ffmpeg -v error -xerror -i test.mp4 -map 0 -fps_mode:v passthrough -enc_time_base:v 1:1000000 -f null -
 ```
 
+### 离线中断恢复验证
+
+带 FFmpeg 的 Windows 主机可执行 `droidpane-gui.exe --record-probe sample.mp4 h264 fmp4`。也可改用 `hevc`。该入口只生成 640×360 合成画面和静音 PCM，约 4 秒完成，使用与实时录制相同的异步封装线程。每次指定新的文件名。在一次独立测试中，等到标准错误出现 `fmp4 committed=3` 后仅终止这个离线写入进程。用上面的 ffprobe 和 ffmpeg 命令分别检查正常文件和中断文件。不要通过强停真实设备会话来模拟录像损坏。
+
 ## 验收范围
 
-* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、36 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
+* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、40 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
 * `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
 * Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
 * GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。

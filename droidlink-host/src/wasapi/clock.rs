@@ -70,10 +70,17 @@ impl Servo {
         self.integral = 0;
     }
 
+    fn burst_guard(&self) -> i64 {
+        // Repeated quiet intervals over 22 ms cross two common endpoint
+        // periods. Keep up to 3 ms extra only on those bursty sources.
+        (self.jitter_us - 12_000).clamp(0, 3_000)
+    }
+
     pub fn update(&mut self, quantum_us: u64) {
-        let desired = (19_000
+        let desired = (16_000
             + (quantum_us / 2).min(6_000) as i64
             + self.jitter_us.min(24_000)
+            + self.burst_guard()
             + self.reserve_us)
             .clamp(22_000, 52_000);
         // Raise the floor rapidly, release it gradually. The resampler
@@ -82,7 +89,7 @@ impl Servo {
     }
     pub fn initial_us(&self) -> i64 {
         self.target_us
-            .max((20_000 + self.jitter_us + self.reserve_us).min(52_000))
+            .max((20_000 + self.jitter_us + self.burst_guard() + self.reserve_us).min(52_000))
     }
     pub fn correct(&mut self, queued_us: i64, skew: Option<i64>, ppm: i32, quantum_us: u64) -> i32 {
         // A positive phase error means audio leads. Increase the target to
@@ -109,18 +116,34 @@ pub(super) struct Anchor {
     pub when: Instant,
 }
 impl Anchor {
-    pub fn deadline(self, video_us: u64, now: Instant) -> Instant {
+    fn delta(self, video_us: u64, now: Instant) -> Option<i64> {
         if video_us == 0
             || self.pts_us == 0
             || self.pts_us.abs_diff(video_us) > 250_000
             || now.saturating_duration_since(self.when) > Duration::from_millis(100)
         {
-            return now;
+            return None;
         }
         let difference = i128::from(video_us) - i128::from(self.pts_us);
         let delta = difference + self.when.saturating_duration_since(now).as_micros() as i128
             - now.saturating_duration_since(self.when).as_micros() as i128;
-        now + Duration::from_micros(delta.clamp(0, 60_000) as u64)
+        Some(delta.clamp(-250_000, 250_000) as i64)
+    }
+    pub fn deadline(self, video_us: u64, now: Instant, lead_us: u64) -> Instant {
+        let delta = self.delta(video_us, now).unwrap_or(0);
+        now + Duration::from_micros((delta - lead_us.min(12_000) as i64).clamp(0, 60_000) as u64)
+    }
+    /// Learn scheduling and Present overhead from completed frames. A late
+    /// video frame requires an earlier wakeup. A stall or an expired clock
+    /// cannot contribute an unbounded correction.
+    pub fn adjust_lead(self, video_us: u64, now: Instant, lead_us: u64) -> u64 {
+        let Some(error) = self
+            .delta(video_us, now)
+            .filter(|v| v.unsigned_abs() <= 24_000)
+        else {
+            return lead_us;
+        };
+        (lead_us as i64 - (error / 8).clamp(-1_000, 1_000)).clamp(0, 12_000) as u64
     }
 }
 
@@ -139,7 +162,7 @@ mod tests {
         }
         assert_eq!(s.jitter_us, 9_000);
         let high = s.target_us;
-        assert_eq!(high, 30_500);
+        assert_eq!(high, 27_500);
         for i in 0..400 {
             now += Duration::from_millis(if i % 64 == 0 { 50 } else { 10 });
             s.arrival(now);
@@ -149,6 +172,26 @@ mod tests {
         assert_eq!(s.target_us, 22_000);
         s.starved();
         assert!(s.initial_us() >= 26_000);
+    }
+    #[test]
+    fn burst_headroom_only_applies_to_frequent_long_gaps() {
+        let mut s = Servo::default();
+        let mut at = Instant::now();
+        s.arrival(at);
+        for i in 0..128 {
+            at += Duration::from_micros([25_000, 0, 5_000][i % 3]);
+            s.arrival(at);
+            s.update(10_000);
+        }
+        assert_eq!(s.jitter_us, 15_000);
+        assert_eq!(s.target_us, 39_000);
+        assert_eq!(s.initial_us(), 39_000);
+        for _ in 0..600 {
+            at += Duration::from_millis(10);
+            s.arrival(at);
+            s.update(10_000);
+        }
+        assert_eq!(s.target_us, 22_000);
     }
     #[test]
     fn slew_signed_phase_and_integral_stay_bounded() {
@@ -176,18 +219,26 @@ mod tests {
             when: now + Duration::from_millis(5),
         };
         assert_eq!(
-            anchor.deadline(2_023_000, now),
+            anchor.deadline(2_023_000, now, 0),
             now + Duration::from_millis(28)
         );
         assert_eq!(
-            anchor.deadline(2_200_000, now),
+            anchor.deadline(2_200_000, now, 0),
             now + Duration::from_millis(60)
         );
-        assert_eq!(anchor.deadline(1_990_000, now), now);
+        assert_eq!(anchor.deadline(1_990_000, now, 0), now);
         for stamp in [0, 1, u64::MAX] {
-            assert_eq!(anchor.deadline(stamp, now), now);
+            assert_eq!(anchor.deadline(stamp, now, 0), now);
         }
+        assert_eq!(
+            anchor.deadline(2_023_000, now, 6_000),
+            now + Duration::from_millis(22)
+        );
+        assert_eq!(anchor.adjust_lead(1_987_000, now, 0), 1000);
+        assert_eq!(anchor.adjust_lead(2_003_000, now, 6000), 5000);
+        assert_eq!(anchor.adjust_lead(1_987_000, now, 12000), 12000);
+        assert_eq!(anchor.adjust_lead(1_900_000, now, 7000), 7000);
         let stale = now + Duration::from_millis(106);
-        assert_eq!(anchor.deadline(2_200_000, stale), stale);
+        assert_eq!(anchor.deadline(2_200_000, stale, 0), stale);
     }
 }

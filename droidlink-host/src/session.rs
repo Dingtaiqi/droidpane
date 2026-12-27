@@ -123,8 +123,10 @@ impl Deployment {
             // Only a generated lowercase hex token and a compile-time byte
             // count are interpolated. No caller-supplied path crosses a shell.
             let path = &d.jar;
-            let mut io=d.adb.service(&format!(
-                "exec:/system/bin/su 2000 /system/bin/sh -c 'test $(id -u) = 2000 && umask 077 && set -C && head -c {} > {path} && chmod 400 {path} && wc -c < {path}'",JAR.len()
+            let mut io = d.adb.service(&format!(
+                "exec:/system/bin/su 2000 /system/bin/sh -c 'test $(id -u) = 2000 && \
+                 umask 077 && set -C && head -c {} > {path} && chmod 400 {path} && wc -c < {path}'",
+                JAR.len()
             ))?;
             io.write_all(JAR)?;
             let mut reply = String::new();
