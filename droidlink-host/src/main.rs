@@ -462,6 +462,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_socket_cancellation_is_retryable_during_a_resumable_pull() {
+        use std::io::{Error, ErrorKind};
+        for code in [10004, 10058, 995] {
+            let normalized = session::winsock_error(Error::from_raw_os_error(code));
+            assert_eq!(normalized.kind(), ErrorKind::ConnectionAborted);
+            assert_eq!(
+                normalized
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(code)
+            );
+            assert!(is_transport(&normalized.into()));
+        }
+        let local = Error::from_raw_os_error(995);
+        assert!(!is_transport(&local.into()));
+        let refused = session::winsock_error(Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        assert!(!is_transport(&refused.into()));
+        assert!(!is_transport(&anyhow::anyhow!("progress cancelled")));
+        assert!(!is_transport(&anyhow::anyhow!("cancelled at 10004 bytes")));
+    }
+
+    #[test]
     fn continuous_is_explicit_and_timed_capture_stays_bounded() -> Result<()> {
         let options = Options {
             display: 17,

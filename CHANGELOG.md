@@ -13,6 +13,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Added
 - [Offline Windows GPU reconnect test](conformance/offline-reconnect/README.md) for H.264 and HEVC. It exercises video, launch and control channel recovery with synthetic frames and checks the final telemetry event against the viewer totals.
 
+### Fixed
+- Cancel pending Windows socket I/O when a session stops or the agent exits and its forward remains half-open. A resumed download can retry after a disconnect during the initial ping or a data block. Explicit cancellation still stops the transfer.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

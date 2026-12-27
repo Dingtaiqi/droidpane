@@ -131,7 +131,8 @@ pub fn pull(
     let mut file = open_stage(&tmp, resume)?;
     let start = Instant::now();
     let initial = file.metadata()?.len();
-    let result = file::download(io, &mut file, remote, resume, progress);
+    let mut socket = crate::session::SocketIo(io);
+    let result = file::download(&mut socket, &mut file, remote, resume, progress);
     if matches!(&result,Err(e) if e.is::<file::Integrity>()) {
         file.set_len(initial)?;
     }

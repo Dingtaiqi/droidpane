@@ -246,10 +246,44 @@ pub fn tune(io: &TcpStream) -> Result<()> {
     io.set_write_timeout(Some(Duration::from_secs(35)))?;
     Ok(())
 }
+// A canceled Winsock operation may return WSAEINTR, WSAESHUTDOWN or
+// ERROR_OPERATION_ABORTED. Only errors from the TCP side of a resumable
+// transfer can be normalized here. Local files and callbacks bypass this.
+#[cfg(any(windows, test))]
+pub(crate) fn winsock_error(cause: std::io::Error) -> std::io::Error {
+    match cause.raw_os_error() {
+        Some(10004 | 10058 | 995) => std::io::Error::new(ErrorKind::ConnectionAborted, cause),
+        _ => cause,
+    }
+}
+
+fn socket_result<T>(result: std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    let result = result.map_err(winsock_error);
+    result
+}
+
+pub(crate) struct SocketIo<'a>(pub &'a mut TcpStream);
+
+impl Read for SocketIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        socket_result(self.0.read(buf))
+    }
+}
+impl Write for SocketIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        socket_result(self.0.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        socket_result(self.0.flush())
+    }
+}
+
 pub fn ping(io: &mut TcpStream) -> Result<u128> {
     let t = Instant::now();
-    Header::new(Kind::Ping, 0, 0).send(io, &[])?;
-    Header::receive(io, &mut vec![])?.expect(Kind::Pong, 0, 0)?;
+    let mut socket = SocketIo(io);
+    Header::new(Kind::Ping, 0, 0).send(&mut socket, &[])?;
+    Header::receive(&mut socket, &mut vec![])?.expect(Kind::Pong, 0, 0)?;
     Ok(t.elapsed().as_micros())
 }
 

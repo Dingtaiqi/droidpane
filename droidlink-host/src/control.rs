@@ -39,6 +39,26 @@ pub fn active() -> Result<()> {
     Ok(())
 }
 
+// Shut the connection down first so no new read can wait for data.
+// On Winsock a recv already in progress can outlive SD_BOTH indefinitely
+// unless the peer sends FIN. Cancel only this connection's pending I/O.
+fn disconnect(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    {
+        use std::{ffi::c_void, os::windows::io::AsRawSocket};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelIoEx(file: *mut c_void, overlapped: *mut c_void) -> i32;
+        }
+        // SAFETY: the watcher owns this socket clone for the whole call.
+        // A null request selects outstanding operations on the socket. The
+        // caller of each operation still owns its buffer until it returns.
+        // ERROR_NOT_FOUND is normal if nothing is pending.
+        let _ = unsafe { CancelIoEx(stream.as_raw_socket() as *mut _, std::ptr::null_mut()) };
+    }
+}
+
 pub struct Watcher {
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -63,7 +83,7 @@ impl Watcher {
                     return;
                 }
                 if cancelled() {
-                    let _ = stream.shutdown(Shutdown::Both);
+                    disconnect(&stream);
                     return;
                 }
                 if let Some(deadline) = ended {
@@ -72,7 +92,7 @@ impl Watcher {
                     // to drain, then interrupt a stranded forward. Healthy
                     // transfers, including long prefix checks, have no deadline.
                     if std::time::Instant::now() >= deadline {
-                        let _ = stream.shutdown(Shutdown::Both);
+                        disconnect(&stream);
                         return;
                     }
                     continue;
@@ -85,7 +105,7 @@ impl Watcher {
                         if e.kind() != ErrorKind::WouldBlock
                             && e.kind() != ErrorKind::Interrupted =>
                     {
-                        let _ = stream.shutdown(Shutdown::Both);
+                        disconnect(&stream);
                         return;
                     }
                     _ => (),
@@ -121,6 +141,125 @@ pub fn wait(mut delay: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn local_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let peer = listener.accept().unwrap().0;
+        for stream in [&here, &peer] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+        }
+        (here, peer)
+    }
+
+    fn terminal(result: &std::io::Result<usize>) -> bool {
+        use std::io::ErrorKind;
+        match result {
+            Ok(0) => true,
+            Err(e) => {
+                matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::NotConnected
+                        | ErrorKind::BrokenPipe
+                ) || cfg!(windows) && e.raw_os_error() == Some(10058)
+            }
+            _ => false,
+        }
+    }
+
+    fn blocked_forward(cancel: bool) {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        let (mut host, mut peer) = local_pair();
+        let (launch, launch_peer) = local_pair();
+        let (mut other, mut other_peer) = local_pair();
+        let (other_launch, _second) = local_pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _watch = scoped(stop.clone(), || Watcher::new(&host, &launch).unwrap());
+        let _control = scoped(Arc::default(), || {
+            Watcher::new(&other, &other_launch).unwrap()
+        });
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (ready, armed) = mpsc::sync_channel(0);
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                ready.send(()).unwrap();
+                let first = host.read(&mut [0]);
+                let first_at = Instant::now();
+                let second = host.read(&mut [0]);
+                (first, first_at, second, Instant::now())
+            });
+            armed.recv_timeout(Duration::from_secs(2)).unwrap();
+            thread::sleep(Duration::from_millis(75));
+            assert!(!read.is_finished());
+            let cut = Instant::now();
+            if cancel {
+                stop.store(true, Ordering::Release);
+            } else {
+                launch_peer.shutdown(Shutdown::Write).unwrap();
+            }
+            // Never ACK the FIN or drop the peer to make the test pass.
+            let observed = peer.read(&mut [0]);
+            let peer_at = Instant::now();
+            let (first, first_at, second, second_at) = read.join().unwrap();
+            let limit = cut + Duration::from_secs(3);
+            assert!(terminal(&observed) && peer_at <= limit, "peer {observed:?}");
+            let interrupted = cfg!(windows)
+                && first
+                    .as_ref()
+                    .is_err_and(|e| matches!(e.raw_os_error(), Some(10004 | 995)));
+            assert!(
+                first_at >= cut && first_at <= limit && (terminal(&first) || interrupted),
+                "host {first:?}"
+            );
+            assert!(
+                terminal(&second)
+                    && second_at <= limit
+                    && second_at.duration_since(first_at) <= Duration::from_millis(250),
+                "terminal read {second:?}"
+            );
+        });
+        other.write_all(b"ok").unwrap();
+        let mut ack = [0; 2];
+        other_peer.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ok");
+        assert!(!cancelled());
+    }
+
+    #[test]
+    fn launch_eof_interrupts_an_already_pending_forward_read() {
+        blocked_forward(false);
+    }
+
+    #[test]
+    fn local_stop_interrupts_an_already_pending_forward_read() {
+        blocked_forward(true);
+    }
+
+    #[test]
+    fn launch_eof_keeps_final_bytes_drainable_during_grace() {
+        use std::io::{Read, Write};
+        let (mut io, mut peer) = local_pair();
+        let (agent, owner) = local_pair();
+        let guard = Watcher::new(&io, &agent).unwrap();
+        owner.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(175));
+        peer.write_all(b"digest").unwrap();
+        let mut last = [0; 6];
+        io.read_exact(&mut last).unwrap();
+        assert_eq!(&last, b"digest");
+        io.write_all(b"ack").unwrap();
+        peer.read_exact(&mut last[..3]).unwrap();
+        assert_eq!(&last[..3], b"ack");
+        drop(guard);
+    }
+
     #[test]
     fn closing_one_view_only_interrupts_its_own_watcher() {
         use std::{

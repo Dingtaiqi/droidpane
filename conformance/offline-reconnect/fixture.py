@@ -124,6 +124,8 @@ class State:
         self.start = micros()
         self.limit = MIN_SECONDS
         self.lock = threading.RLock()
+        self.retry = threading.Condition(self.lock)
+        self.retried = {}
         self.launches = {}
         self.control = {}
         self.videos = []
@@ -144,6 +146,10 @@ class State:
             m = re.search(r"present_generation=(\d+) path=dxgi-zero-copy", line)
             if m:
                 self.presented[int(m[1])] = now
+            m = re.search(r"video retry=(\d+) delay_ms=", line)
+            if m:
+                self.retried[int(m[1])] = now
+                self.retry.notify_all()
 
     def error(self, message):
         with self.lock:
@@ -271,14 +277,28 @@ class Forward(Base):
         if mode == "launch":
             # Force only launch EOF. The watcher must release the independent forward.
             launch.shutdown(socket.SHUT_WR)
-            sock.settimeout(3)
+            cut = state.cuts[number - 1]
+            deadline = cut + 3_000_000
+            sock.settimeout(max(0, deadline - micros()) / 1e6)
             try:
                 require(sock.recv(1) == b"", "forward still active after launch EOF")
             except ConnectionError:
                 pass
-            with state.lock:
+            closed = micros()
+            require(closed <= deadline, "forward closure exceeded three seconds")
+            with state.retry:
+                state.log(f"watcher_closed_forward_ms={(closed-cut)/1000:.2f}")
+                if "launch" in CUTS[:number - 1]:
+                    # On this pass, withhold the reciprocal FIN. Returning from
+                    # session() would close the socket and could wake a stranded
+                    # Windows recv even if the viewer never cancelled it.
+                    state.retry.wait_for(lambda: number in state.retried,
+                                         max(0, deadline - micros()) / 1e6)
+                    retry = state.retried.get(number)
+                    require(retry is not None and cut <= retry <= deadline,
+                            "viewer failed to retry while the forward remained open")
+                    state.log(f"held_forward_retry_ms={(retry-cut)/1000:.2f} cut={number}")
                 state.reaped += 1
-                state.log(f"watcher_closed_forward_ms={(micros()-state.cuts[number-1])/1000:.2f}")
         elif mode == "restart":
             require(control, "missing control session before restart")
             for c, owner in control:
