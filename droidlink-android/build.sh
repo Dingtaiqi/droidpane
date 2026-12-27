@@ -11,7 +11,8 @@ BUILD=$(mktemp -d "$OUT/stage.XXXXXXXX")
 trap 'rm -rf -- "$BUILD"' EXIT
 mkdir "$BUILD/classes" "$BUILD/dex"
 javac -encoding UTF-8 --release 11 -cp "$PLATFORM" -d "$BUILD/classes" droidlink-android/src/link/*.java
-javac -encoding UTF-8 --release 11 -cp "$BUILD/classes" -d "$OUT/test" droidlink-android/test/link/*.java
+javac -encoding UTF-8 --release 11 -cp "$BUILD/classes" -d "$OUT/test" droidlink-android/test/link/*.java \
+  droidlink-android/test/android/hardware/display/*.java
 java -cp "$BUILD/classes:$OUT/test" link.Check
 java -cp "$BUILD/classes:$OUT/test" link.ScreenProbe
 java -cp "$BUILD/classes:$OUT/test" link.VideoProbe
@@ -34,6 +35,14 @@ for key in csd-0 csd-1 csd-2; do
 done
 echo 'DEX MediaCodec output format and CSD forwarding PASS'
 grep -q 'Llink/Agent;' "$BUILD/inspect.txt"
+grep -Fq 'Llink/DisplayLab;' "$BUILD/inspect.txt"
+grep -Fq 'Landroid/hardware/display/VirtualDisplay;.setRotation:(I)V' "$BUILD/inspect.txt"
+grep -Fq 'Landroid/media/MediaCodec;.getCodecInfo:()Landroid/media/MediaCodecInfo;' "$BUILD/inspect.txt"
+if grep -Fq 'Landroid/hardware/display/DisplayManagerGlobal;' "$BUILD/inspect.txt"; then
+  echo 'JVM display stub leaked into DEX' >&2
+  exit 1
+fi
+echo 'DEX display lab rotation, hardware introspection and stub isolation PASS'
 jar --create --date=2024-01-01T00:00:00Z --file "$OUT/droidlink-agent.jar" -C "$BUILD/dex" classes.dex
 cp "$BUILD/dex/classes.dex" "$OUT/classes.dex"
 cp "$BUILD/classes.jar" "$OUT/classes.jar"

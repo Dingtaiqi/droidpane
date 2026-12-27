@@ -2,6 +2,7 @@ package link;
 import java.io.*;
 import java.nio.*;
 import java.util.*;
+import android.hardware.display.DisplayManagerGlobal;
 public class ScreenProbe {
     static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
     static void otherDisplayIsolated() throws Exception {
@@ -45,7 +46,42 @@ public class ScreenProbe {
         check(!new Screens.Mode(540,960,0,null,"other").sameSource(
                 new Screens.Mode(540,960,0,null,lab.name)),"renamed source accepted");
     }
+    private static void deny(Screens.Reader reader,int id,String name) throws Exception {
+        try {
+            reader.requireCodecLab(id,name);
+            throw new AssertionError("unexpected lab approval");
+        } catch(IOException expected){}
+    }
+
+    private static void reflectedDisplay() throws Exception {
+        Screens.Reader reader=new Screens.Reader();
+        DisplayManagerGlobal service=DisplayManagerGlobal.getInstance();
+        DisplayManagerGlobal.Info info=service.info;
+        String expected=info.name;
+        check(reader.snapshot().keySet().equals(Set.of(33)),"mirror or missing display leaked");
+        check(reader.source(33).codecBars(),"valid lab name rejected");
+        reader.requireCodecLab(33,expected);
+        deny(reader,0,expected);
+        deny(reader,34,expected);
+        deny(reader,104,expected);
+        deny(reader,33,expected.substring(0,expected.length()-1));
+        info.ownerUid=1000;deny(reader,33,expected);
+        info.ownerUid=2000;
+        info.flags=0;deny(reader,33,expected);
+        info.flags=4;
+        info.name="DroidPaneLab-dl-123-codec";
+        check(!reader.source(33).codecBars(),"truncated name accepted");
+        info.name=expected;
+        info.rotation=1;info.logicalWidth=960;info.logicalHeight=540;
+        Screens.Mode rotated=reader.source(33);
+        check(rotated.rotation==1 && rotated.width==960 && rotated.height==540,"stale display info");
+        service.info=null;
+        check(reader.source(33)==null,"lost display still readable");
+    }
+
     public static void main(String[] a) throws Exception{
+        reflectedDisplay();
+        System.out.println("reflected display ownership, privacy, exact name, fresh metadata and mirror filtering PASS");
         inputSource();
         System.out.println("display input identity, removal, reuse and lab isolation PASS");
         check(Arrays.equals(Screens.activeIds(new Simple()),new int[]{0,17}),"simple enumeration");
