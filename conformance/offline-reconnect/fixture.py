@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""V4 Windows offline GUI recovery test. Never talks to system adb or a device."""
+"""Offline Windows GUI recovery and telemetry test. Never talks to system adb or a device."""
 import argparse
 import csv
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -185,7 +186,7 @@ class Smart(Base):
                     break
                 require(op == b"DATA" and 0 < n <= 65536, "bad DATA")
                 received.update(read(sock, n))
-            require(received.hexdigest() == state.jar_sha256, "V4 embedded JAR mismatch")
+            require(received.hexdigest() == state.jar_sha256, "embedded JAR mismatch")
             with state.lock:
                 state.checks += 1
             sock.sendall(b"OKAY" + bytes(4))
@@ -343,6 +344,26 @@ def check(state, result):
     return frames, gap
 
 
+def check_telemetry(path, frames):
+    """Check the live writer independently of the diagnostics on stderr."""
+    records = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+    require(len(records) >= 2, "missing periodic telemetry")
+    require(any(row["event"] == "sample" for row in records), "missing live sample")
+    require([row["event"] for row in records].count("closed") == 1, "expected one close event")
+    for row in records:
+        require(row["schema"] == 1 and row["display"] == DISPLAY, "incorrect telemetry stream")
+        require(row["audio_mode"] == "off" and row["audio"] is None, "unexpected audio session")
+        require(row["profile"] == 3 and row["rejected_profile"] == 0, "unexpected profile change")
+    for a, b in zip(records, records[1:]):
+        for field in ("elapsed_ms", "frames", "generation"):
+            require(a[field] <= b[field], f"telemetry regressed for {field}")
+    last = records[-1]
+    require(last["event"] == "closed" and last["recording"] == "idle", "unclean final event")
+    require(last["frames"] == frames and last["generation"] == len(CUTS) + 1,
+            "final telemetry disagrees with presented frames or generation")
+    return len(records)
+
+
 def calibrate(root, env, state):
     # Warm the read-only mock on the same view. Time command startup and
     # lookup separately from the first rendered picture following each cut.
@@ -381,17 +402,21 @@ def run(args, codec, rows):
                    ANDROID_SERIAL="PANE_OFFLINE", DP_FIXTURE_PORT=str(video.port),
                    PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
         calibrate(root, env, state)
+        telemetry = report_path(root, f"offline-reconnect-{codec}.jsonl")
         gui = [str(root / "droidpane-gui.exe"), "--hidden", "--no-abr", "--no-audio",
+                "--bitrate", "8000000", "--telemetry", "-",
                 "--serial", "PANE_OFFLINE", "--display", str(DISPLAY), "--fps", str(FPS),
                 "--width", str(WIDTH), "--height", str(HEIGHT), "--decoder", "mf",
                 "--codec", codec, "--live-seconds", str(state.limit)]
         info = subprocess.STARTUPINFO()
         info.dwFlags = subprocess.STARTF_USESHOWWINDOW
         info.wShowWindow = subprocess.SW_HIDE
-        with subprocess.Popen(gui, env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, creationflags=HIDDEN, startupinfo=info) as proc:
+        with telemetry.open("wb") as output, subprocess.Popen(
+            gui, env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.PIPE, creationflags=HIDDEN, startupinfo=info
+        ) as proc:
             def capture():
-                for buf in proc.stdout:
+                for buf in proc.stderr:
                     line = buf.decode("utf8", "replace").rstrip()
                     state.log(re.sub(r"dl-[0-9a-f]{32}", "dl-<fixture>", line))
             reader = threading.Thread(target=capture, daemon=True)
@@ -408,6 +433,11 @@ def run(args, codec, rows):
                 state.stop.set()
             result = proc.returncode
     frames, gap = check(state, result)
+    try:
+        count = check_telemetry(telemetry, frames)
+        state.log(f"telemetry_records={count} final_generation={len(CUTS)+1} closed=true")
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        state.error(f"invalid telemetry: {error}")
     ok = not state.errors
     durations = []
     for i, cut in enumerate(state.cuts):

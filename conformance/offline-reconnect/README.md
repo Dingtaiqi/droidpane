@@ -37,9 +37,13 @@ if ($LASTEXITCODE -ne 0) { throw "Offline reconnect test failed" }
 
 每种编码按模拟命令的预热耗时选择 18 至 150 秒的运行时限。该预算不改变 GUI 的重连退避或清理超时。进程超时或任一检查失败时，脚本返回非零值。
 
+## 遥测复核
+
+本夹具使用 0.4.1 的 `--telemetry -` 接口。每个编码分别保留标准输出的 JSON Lines 和标准错误中的呈现日志。测试逐行读取 JSON，检查显示编号、关闭音频、原始档位、帧数与代次单调性。最后一行必须是该窗口唯一的 `closed` 事件，代次为 7，帧数与 `viewer` 报告一致。断流期间可能没有新画面到达，测试不按固定样本数量推断恢复次数。
+
 ## 读取结果
 
-运行目录的 `review` 子目录只写入本测试的日志与 CSV。重复运行将更新同名报告。完整试验生成 `offline-reconnect-h264.log`、`offline-reconnect-hevc.log` 和 `offline-reconnect.csv`。仅测单一编码时，CSV 文件名也带编码后缀。
+运行目录的 `review` 子目录只写入本测试的日志、JSONL 与 CSV。重复运行将更新同名报告。完整试验生成 `offline-reconnect-h264.log`、`offline-reconnect-hevc.log`、`offline-reconnect-h264.jsonl`、`offline-reconnect-hevc.jsonl` 和 `offline-reconnect.csv`。仅测单一编码时，CSV 文件名也带编码后缀。
 
 - `stream_reopened_us` 从断开开始计时，终点为模拟服务收到下一次视频流请求。
 - `first_present_observed_us` 的终点为测试程序读到恢复后的首帧呈现日志，包含重试、模拟命令、解码、呈现和读取日志的时间。
