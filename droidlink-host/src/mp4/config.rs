@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Convert Annex-B delimiters only. The codec parameter sets go in the sample
 //! description and the remaining bytes are copied verbatim into each sample.
 use anyhow::{Context, Result, ensure};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! One device-wide playback mix per process. Its own authenticated deployment,
 //! reader and cancellation scope keep denial, disconnection and back-pressure
 //! independent of video. Neither the PCM nor a device's media titles are logged.

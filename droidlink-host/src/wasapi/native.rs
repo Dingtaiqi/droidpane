@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! COM objects never leave the render MTA. Owned events outlive the audio
 //! client and waiting on the stop event makes drop independent of callbacks.
 use super::{BUFFERED_PACKETS, Encoding, Format, Mixer, PACKET_BYTES, Packet, Timing};

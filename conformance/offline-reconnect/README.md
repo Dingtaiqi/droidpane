@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Windows 隐藏窗口断流复测
 
 这个可选试验在 Windows GPU 上运行真实的 `droidpane-gui.exe`。每个编码启动一个隐藏窗口，在同一进程、同一窗口内连续恢复六次视频。测试使用模拟的本机 ADB 服务、合成视频和固定的虚拟显示号。无需连接设备，也无需运行系统 ADB。结果覆盖 Windows 解码与呈现、连接监视和控制通道重建。Android 系统服务、USB、设备权限、音频和动态码率需单独验证。

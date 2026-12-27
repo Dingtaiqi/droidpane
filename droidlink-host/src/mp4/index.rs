@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Index generation is deferred until all sample offsets and timestamps are
 //! known. Both movie and media headers use version 1 for 64-bit durations.
 use super::{AUDIO_HZ, Description, Muxer, PCM_BYTES, VIDEO_HZ, pcm_us};

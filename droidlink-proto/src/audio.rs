@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A single device-wide playback mix on its own authenticated connection.
 //! The descriptor is network order. Each sample is signed LE PCM16, L then R.
 //! PTS is the Android monotonic time of the first stereo frame in microseconds.

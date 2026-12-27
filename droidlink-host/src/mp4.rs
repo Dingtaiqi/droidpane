@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Non-fragmented ISO BMFF recording. The media payload is streamed to disk
 //! once. Only sample indexes and a bounded amount of pre-roll stay in RAM.
 //! The live encoder requests zero B frames, so decode and presentation order
