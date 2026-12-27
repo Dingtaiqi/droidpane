@@ -447,6 +447,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         Error(String),
     }
     type Mailbox = FrameMailbox<Update>;
+    fn submit_frame(mailbox: &Mailbox, next: Update) {
+        mailbox.replace(next, |previous| matches!(previous, Update::Frame(_)));
+    }
 
     struct Decoder {
         decoder: Option<Box<dyn VideoDecoder>>,
@@ -464,8 +467,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             self.source = None;
             self.decoder = None;
             self.times.clear();
-            self.frames.publish(Update::Reset);
-            self.generation = self.generation.wrapping_add(1);
+            submit_frame(&self.frames, Update::Reset);
         }
         fn feed(
             &mut self,
@@ -486,6 +488,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     source.height,
                     self.device.clone(),
                 )?);
+                self.generation = self.generation.wrapping_add(1);
                 self.source = Some(mode);
                 eprintln!(
                     "decoder_generation={} decoder={} codec={} coded={}x{} native={}x{} rotation={}",
@@ -521,14 +524,17 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     .position(|(time, _)| *time == frame.pts_us)
                     .and_then(|i| self.times.remove(i))
                     .map(|(_, t)| t);
-                self.frames.publish(Update::Frame(Picture {
-                    frame,
-                    source,
-                    generation: self.generation,
-                    origin,
-                    bytes: total,
-                    decoder: decoder.name(),
-                }));
+                submit_frame(
+                    &self.frames,
+                    Update::Frame(Picture {
+                        frame,
+                        source,
+                        generation: self.generation,
+                        origin,
+                        bytes: total,
+                        decoder: decoder.name(),
+                    }),
+                );
             }
             Ok(())
         }
@@ -578,13 +584,16 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let display = opts.display;
         let adb = pinned.clone();
         let events = notice.clone();
+        let verify = opts.lab_controls;
         workers.spawn(move |stop| {
             let mut attempt = 0u8;
             while !stop.load(Ordering::Acquire) && !control::cancelled() {
                 let res = Session::open(&adb, jar.as_deref()).and_then(|mut s| {
                     attempt = 0;
                     input::drive(&mut s.io, display, &queue, &stop, |f| {
-                        let _ = events.try_send(f);
+                        if verify || !matches!(f, Feedback::Delivered(_)) {
+                            let _ = events.try_send(f);
+                        }
                     })
                 });
                 if stop.load(Ordering::Acquire) || control::cancelled() {
@@ -621,7 +630,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         session.io.set_read_timeout(None)?;
                         session.io.set_write_timeout(None)?;
                         let begin = Instant::now();
-                        let mut watermark=None;
+                        let mut watermark = None;
                         data::push(
                             &mut session.io,
                             path.to_str().context("non-Unicode file name")?,
@@ -632,9 +641,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                                 let pct = 100.0 * (p.done as f64) / (p.total.max(1) as f64);
                                 let rate =
                                     p.done as f64 / 1e6 / begin.elapsed().as_secs_f64().max(1e-3);
-                                if watermark!=Some((pct/25.0) as u32){
+                                if watermark != Some((pct / 25.0) as u32) {
                                     eprintln!("drop_progress done={} total={} pct={pct:.1} MBps={rate:.3}",p.done,p.total);
-                                    watermark=Some((pct/25.0) as u32);
+                                    watermark = Some((pct / 25.0) as u32);
                                 }
                                 put(Some(format!(
                                     "{}  {:.1}%  {:.2} MB/s",
@@ -650,6 +659,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     let note = match result {
                         Ok(summary) => {
                             eprintln!("drop_upload {summary}");
+                            let _=notice.try_send(Feedback::Uploaded);
                             "Saved to Android Download"
                         }
                         Err(e) => {
@@ -752,11 +762,29 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         }
     }
 
-    fn feedback(hwnd: HWND, rx: &mpsc::Receiver<Feedback>) {
+    #[derive(Default)]
+    struct Receipts {
+        keys: u32,
+        scrolls: u32,
+        drops: u32,
+    }
+    fn feedback(hwnd: HWND, rx: &mpsc::Receiver<Feedback>, proof: &mut Receipts) {
         for item in rx.try_iter() {
             match item {
                 Feedback::Status(msg) => window::status(msg),
-                Feedback::Copied(version, text) => {
+                Feedback::Uploaded => proof.drops += 1,
+                Feedback::Delivered(kind) => {
+                    if kind == Kind::Key {
+                        proof.keys += 1;
+                    }
+                    if kind == Kind::Scroll {
+                        proof.scrolls += 1;
+                    }
+                }
+                Feedback::Copied(epoch, version, text) => {
+                    if !window::current_copy(epoch) {
+                        continue;
+                    }
                     match native::write_clipboard(hwnd, version, &text) {
                         Ok(()) => window::status("Copied from Android"),
                         Err(_) => window::status("Clipboard busy or changed, copy skipped"),
@@ -818,7 +846,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             workers.spawn(move |stop| {
                 let mut decoder = make_decoder();
                 if let Err(e) = shm(&mut decoder, reader, &stop) {
-                    decoder.frames.publish(Update::Error(e.to_string()));
+                    submit_frame(&decoder.frames, Update::Error(e.to_string()));
                 }
             });
             None
@@ -840,6 +868,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut label = "connecting";
         let mut active = None;
         let mut generations = 0u32;
+        let mut proof = Receipts::default();
         let mut controls_sent = false;
         let mut drop_sent = false;
         let mut probes = 0u32;
@@ -860,7 +889,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 break;
             }
             if let Some(rx) = &events {
-                feedback(hwnd, rx);
+                feedback(hwnd, rx, &mut proof);
             }
             if let Some((w, h)) = resize {
                 renderer.resize(w, h)?;
@@ -1004,10 +1033,28 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             percentile(&recent, 0.99)
         );
         if opts.lab_bars {
+            if let Some(rx) = &events {
+                feedback(hwnd, rx, &mut proof);
+            }
+            println!(
+                "lab_ack keys={} scrolls={} drops={}",
+                proof.keys, proof.scrolls, proof.drops
+            );
+            ensure!(
+                !opts.lab_controls || (controls_sent && proof.keys == 2 && proof.scrolls == 2),
+                "missing input acknowledgements"
+            );
+            ensure!(
+                opts.lab_drop.is_none() || (drop_sent && proof.drops == 1),
+                "no completed test file"
+            );
             println!(
                 "lab_result generations={generations} probes={probes} bad_colors={bad_colors}"
             );
-            ensure!(probes > 0 && bad_colors == 0, "lab color mismatch");
+            ensure!(
+                probes >= 4 && probes == generations && bad_colors == 0,
+                "missing lab generation or color mismatch"
+            );
         }
         ensure!(
             opts.live_seconds.is_none() || hud.total_frames() > 0,

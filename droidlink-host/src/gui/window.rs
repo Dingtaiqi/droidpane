@@ -137,8 +137,22 @@ fn cancel_drag() {
     }
 }
 pub fn invalidate() {
-    cancel_drag();
-    state(|st| st.view = None);
+    let captured = state(|st| {
+        st.view = None;
+        st.text = Characters::default();
+        if let Some(q) = &st.input {
+            q.invalidate();
+        }
+        st.drag.take().is_some()
+    });
+    if captured {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+pub fn current_copy(epoch: u64) -> bool {
+    state(|s| s.view.is_some() && s.input.as_ref().is_some_and(|q| q.current(epoch)))
 }
 fn pointer(hwnd: HWND, msg: u32, lp: LPARAM) {
     let (x, y) = coords(lp);

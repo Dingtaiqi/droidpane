@@ -185,13 +185,17 @@ impl<T> FrameMailbox<T> {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn publish(&self, item: T) -> bool {
+        self.replace(item, |_| true)
+    }
+    pub fn replace(&self, item: T, count: impl FnOnce(T) -> bool) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return false;
         }
-        let replaced = guard.slot.replace(item).is_some();
+        let replaced = guard.slot.replace(item).is_some_and(count);
         if replaced {
             guard.dropped += 1;
         }
@@ -277,7 +281,11 @@ impl PerfHud {
 
     #[allow(dead_code)]
     pub fn fps(&self) -> f64 {
-        self.last_fps
+        if self.window_start.elapsed() > Duration::from_secs(1) {
+            0.0
+        } else {
+            self.last_fps
+        }
     }
 
     #[allow(dead_code)]
@@ -403,6 +411,15 @@ mod tests {
         assert!(!mb.publish(4));
     }
 
+    #[test]
+    fn configuration_events_are_not_dropped_pictures() {
+        let mb = FrameMailbox::new();
+        assert!(!mb.replace(false, |was_frame| was_frame));
+        assert!(!mb.replace(false, |was_frame| was_frame));
+        assert!(!mb.replace(true, |was_frame| was_frame));
+        assert!(mb.replace(false, |was_frame| was_frame));
+        assert_eq!(mb.dropped(), 1);
+    }
     #[test]
     fn perf_hud_percentiles_track_distribution() {
         let mut hud = PerfHud::new(100);

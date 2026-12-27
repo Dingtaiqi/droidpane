@@ -32,13 +32,16 @@ pub enum Action {
     Copy(u32),
 }
 pub enum Feedback {
-    Copied(u32, String),
+    Copied(u64, u32, String),
+    Delivered(Kind),
+    Uploaded,
     Status(&'static str),
 }
 
 #[derive(Default)]
 struct Pending {
     connected: bool,
+    generation: u64,
     actions: VecDeque<Action>,
 }
 #[derive(Clone, Default)]
@@ -51,8 +54,24 @@ impl InputQueue {
     pub fn connection(&self, ready: bool) {
         let mut q = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         q.actions.clear();
+        q.generation = q.generation.wrapping_add(1);
         q.connected = ready;
         self.0.1.notify_all();
+    }
+    pub fn current(&self, epoch: u64) -> bool {
+        let q = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.connected && q.generation == epoch
+    }
+    /// Drop *all* pending commands from the old geometry, including taps,
+    /// wheel, text and clipboard requests. Cancel an already transmitted DOWN.
+    pub fn invalidate(&self) {
+        let mut q = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.generation = q.generation.wrapping_add(1);
+        q.actions.clear();
+        if q.connected {
+            q.actions.push_back(Action::Request(Command::CancelTouch));
+            self.0.1.notify_one();
+        }
     }
     pub fn enqueue(&self, action: Action) -> bool {
         let (lock, cv) = &*self.0;
@@ -98,13 +117,17 @@ impl InputQueue {
         cv.notify_one();
         true
     }
+    #[cfg(test)]
     fn next(&self, timeout: Duration) -> Option<Action> {
+        self.take(timeout).map(|(_, action)| action)
+    }
+    fn take(&self, timeout: Duration) -> Option<(u64, Action)> {
         let (lock, cv) = &*self.0;
         let q = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (mut q, _) = cv
             .wait_timeout_while(q, timeout, |q| q.actions.is_empty() && q.connected)
             .unwrap_or_else(|e| e.into_inner());
-        q.actions.pop_front()
+        q.actions.pop_front().map(|a| (q.generation, a))
     }
 }
 
@@ -205,7 +228,7 @@ pub fn drive(
     }
     let _disconnect = Disconnect(queue);
     while !stop.load(Ordering::Acquire) && !crate::control::cancelled() {
-        let Some(action) = queue.next(Duration::from_millis(40)) else {
+        let Some((generation, action)) = queue.take(Duration::from_millis(40)) else {
             if since.elapsed() >= Duration::from_secs(2) {
                 Header::new(Kind::Ping, 0, 0).send(io, &[])?;
                 Header::receive(io, &mut bytes)?.expect(Kind::Pong, 0, 0)?;
@@ -214,6 +237,9 @@ pub fn drive(
             continue;
         };
         since = Instant::now();
+        if !queue.current(generation) {
+            continue;
+        }
         let (command, clipboard_version) = match action {
             Action::Touch(phase, a, b) => {
                 let two = b.is_some();
@@ -253,10 +279,14 @@ pub fn drive(
         }
         command.send(io, display, next)?;
         match command.reply(io, display, next)? {
-            Reply::Done => {}
+            Reply::Done => match command {
+                Command::Key { .. } => feedback(Feedback::Delivered(Kind::Key)),
+                Command::Scroll { .. } => feedback(Feedback::Delivered(Kind::Scroll)),
+                _ => {}
+            },
             Reply::Clipboard(s) => {
                 if let Some(version) = clipboard_version {
-                    feedback(Feedback::Copied(version, s));
+                    feedback(Feedback::Copied(generation, version, s));
                 }
             }
             Reply::Unavailable => feedback(Feedback::Status("Text or clipboard unavailable")),
@@ -324,6 +354,36 @@ mod tests {
         q.connection(false);
         q.connection(true);
         assert_eq!(q.next(Duration::ZERO), None);
+    }
+    #[test]
+    fn rotation_discards_old_click_wheel_copy_paste_and_surrogate_context() {
+        let q = InputQueue::default();
+        q.connection(true);
+        let send = |a| assert!(q.enqueue(a));
+        send(Action::Touch(Phase::Start, (10, 20), None));
+        let (old, _) = q.take(Duration::ZERO).unwrap();
+        assert!(q.current(old));
+        send(Action::Touch(Phase::End, (10, 20), None));
+        send(Action::Request(Command::Scroll {
+            x: 8,
+            y: 3,
+            vertical: 60,
+            horizontal: 0,
+        }));
+        send(Action::Copy(31));
+        send(Action::Request(Command::Paste("stale".to_string())));
+        q.invalidate();
+        assert!(!q.current(old));
+        assert_eq!(
+            q.next(Duration::ZERO),
+            Some(Action::Request(Command::CancelTouch))
+        );
+        assert_eq!(q.next(Duration::ZERO), None);
+        send(Action::Copy(32));
+        let (new, _) = q.take(Duration::ZERO).unwrap();
+        assert!(q.current(new) && new != old);
+        q.connection(false);
+        assert!(!q.current(new));
     }
     #[test]
     fn multiplex_controls_touch_pinch_and_denial_without_replay() -> Result<()> {
