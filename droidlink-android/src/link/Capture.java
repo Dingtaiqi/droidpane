@@ -61,7 +61,9 @@ final class Capture {
         fmt.setInteger(MediaFormat.KEY_BIT_RATE,bps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
         fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
-        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,1000000L/fps);
+        // A timeout exactly one frame long races normal presentation jitter.
+        // EGL already submits continuously. Only a stalled mirror needs repeats.
+        if(lab==null)fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,2000000L/fps);
         fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD,MediaFormat.COLOR_STANDARD_BT709);
         fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER,MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
         fmt.setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_LIMITED);
@@ -99,6 +101,7 @@ final class Capture {
                 long encodedUs=System.nanoTime()/1000;
                 if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
                     MediaFormat output=encoder.getOutputFormat();
+                    if(lab!=null)LabChannel.codec(lab.name,display,codec,encoder.getCodecInfo(),output);
                     video.format(encodedUs,output.getByteBuffer("csd-0"),output.getByteBuffer("csd-1"),
                             codec==1?output.getByteBuffer("csd-2"):null);
                     continue;
