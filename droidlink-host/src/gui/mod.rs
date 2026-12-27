@@ -561,7 +561,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 } else {
                     (opts.width.min(1280), opts.height.min(900))
                 };
-                let win = Window::create("DroidPane • Video benchmark", w, h, opts.hidden, false)?;
+                let win = Window::create(
+                    "DroidPane • Video benchmark",
+                    w,
+                    h,
+                    opts.hidden,
+                    false,
+                    (index, opts.displays.len()),
+                )?;
                 super::bench::run(
                     gpu,
                     fixture.context("missing fixture")?,
@@ -618,6 +625,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             opts.height,
             opts.hidden,
             false,
+            (0, 1),
         )?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
@@ -1090,7 +1098,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 "expected a private DroidPane lab display"
             );
         }
-        let win = Window::create("DroidPane", opts.width, opts.height, opts.hidden, live)?;
+        let win = Window::create(
+            "DroidPane",
+            opts.width,
+            opts.height,
+            opts.hidden,
+            live,
+            (index, opts.displays.len()),
+        )?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
         let mut renderer = D3D11Renderer::new(gpu, hwnd, w, h, opts.vsync)?;

@@ -2,7 +2,7 @@
 //! borrow across a call that may synchronously send another window message.
 use super::{
     input::{Action, Characters, Coord, InputQueue, Phase, key_code},
-    layout::{Bounds, Viewport},
+    layout::{Bounds, Startup, Viewport},
     native,
 };
 use anyhow::{Result, ensure};
@@ -42,6 +42,7 @@ use windows::{
 struct State {
     quit: bool,
     resize: Option<(u32, u32)>,
+    startup: Option<Startup>,
     saved: Option<(i32, WINDOWPLACEMENT, Option<Bounds>)>,
     input: Option<InputQueue>,
     upload: Option<SyncSender<Vec<PathBuf>>>,
@@ -492,6 +493,11 @@ pub fn fit(hwnd: HWND, w: u32, h: u32, initial: bool) -> Result<(u32, u32)> {
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
             let old = bounds(rect);
+            let (work, initial) = state(|st| {
+                st.startup
+                    .as_ref()
+                    .map_or((work, initial), |s| s.area(work, old, initial))
+            });
             let dpi = GetDpiForWindow(hwnd).max(96);
             let mut border = RECT::default();
             let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
@@ -556,8 +562,20 @@ impl Drop for Window {
     }
 }
 impl Window {
-    pub fn create(title: &str, w: u32, h: u32, hidden: bool, live: bool) -> Result<Self> {
-        state(|st| *st = State::default());
+    pub fn create(
+        title: &str,
+        w: u32,
+        h: u32,
+        hidden: bool,
+        live: bool,
+        pane: (usize, usize),
+    ) -> Result<Self> {
+        state(|st| {
+            *st = State {
+                startup: Startup::new(pane, hidden),
+                ..State::default()
+            }
+        });
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = GetModuleHandleW(None)?;
@@ -619,6 +637,15 @@ impl Window {
             if !hidden {
                 fit(hwnd, w, h, true)?;
                 let _ = ShowWindow(hwnd, SW_SHOW);
+                if state(|st| st.startup.is_some()) {
+                    let mut actual = RECT::default();
+                    GetWindowRect(hwnd, &mut actual)?;
+                    state(|st| {
+                        if let Some(s) = &mut st.startup {
+                            s.shown_at(bounds(actual));
+                        }
+                    });
+                }
             } else {
                 let (x, y) = client(hwnd)?;
                 ensure!(x > 0 && y > 0, "hidden client has no extent");

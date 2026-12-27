@@ -155,6 +155,60 @@ impl Bounds {
         Self { x, y, w, h }
     }
 }
+/// Use the same tile while connecting and when the first video dimensions
+/// arrive. Once the user moves the window, fit around the user's position,
+/// exactly as subsequent rotations do. A hidden fixture keeps its full size.
+#[derive(Clone, Copy)]
+pub struct Startup {
+    index: usize,
+    count: usize,
+    shown: Option<Bounds>,
+}
+impl Startup {
+    pub fn new((index, count): (usize, usize), hidden: bool) -> Option<Self> {
+        (!hidden && count > 1 && index < count).then_some(Self {
+            index,
+            count,
+            shown: None,
+        })
+    }
+
+    pub fn shown_at(&mut self, bounds: Bounds) {
+        self.shown = Some(bounds);
+    }
+
+    pub fn area(&self, work: Bounds, old: Bounds, initial: bool) -> (Bounds, bool) {
+        if !initial || self.shown.is_some_and(|shown| shown != old) {
+            return (work, false);
+        }
+        // Subdivide the longer monitor axis first. Compute both endpoints
+        // so odd dimensions leave no one-pixel overlap or unassigned strip.
+        let long = (self.count - 1).isqrt() + 1;
+        let short = self.count.div_ceil(long);
+        let (cols, rows) = if work.w >= work.h {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let span = |room: i32, index: usize, n: usize| {
+            let boundary = |i: usize| (i64::from(room) * i as i64 / n as i64) as i32;
+            let start = boundary(index);
+            (start, (boundary(index + 1) - start).max(1))
+        };
+        let (dx, w) = span(work.w, self.index % cols, cols);
+        let (dy, h) = span(work.h, self.index / cols, rows);
+        (
+            Bounds {
+                x: work.x + dx,
+                y: work.y + dy,
+                w,
+                h,
+            },
+            true,
+        )
+    }
+}
+
 struct MailboxState<T> {
     slot: Option<T>,
     dropped: u64,
@@ -390,6 +444,64 @@ mod tests {
             viewer_title(base, Some(true)),
             format!("Recording failed · {base}")
         );
+    }
+
+    #[test]
+    fn visible_groups_have_distinct_tiles_on_signed_and_portrait_monitors() {
+        for work in [
+            Bounds {
+                x: -1921,
+                y: -123,
+                w: 1921,
+                h: 1043,
+            },
+            Bounds {
+                x: 1920,
+                y: 0,
+                w: 1079,
+                h: 1919,
+            },
+        ] {
+            for count in 2..=16 {
+                let mut slots = Vec::<Bounds>::new();
+                for i in 0..count {
+                    let mut startup = Startup::new((i, count), false).unwrap();
+                    let (tile, center) = startup.area(work, work, true);
+                    assert!(center);
+                    assert!(tile.x >= work.x && tile.y >= work.y);
+                    assert!(
+                        tile.x + tile.w <= work.x + work.w && tile.y + tile.h <= work.y + work.h
+                    );
+                    for previous in &slots {
+                        assert!(
+                            previous.x + previous.w <= tile.x
+                                || previous.y + previous.h <= tile.y
+                                || tile.x + tile.w <= previous.x
+                                || tile.y + tile.h <= previous.y
+                        );
+                    }
+                    slots.push(tile);
+                    let shown = work.place(tile, (640, 960), 12, true);
+                    startup.shown_at(shown);
+                    assert_eq!(startup.area(work, shown, true), (tile, true));
+                    let moved = Bounds {
+                        x: shown.x + 13,
+                        ..shown
+                    };
+                    assert_eq!(startup.area(work, moved, true), (work, false));
+                    assert_eq!(startup.area(work, shown, false), (work, false));
+                }
+                if count == 2 {
+                    if work.w >= work.h {
+                        assert_eq!(slots[0].x + slots[0].w, slots[1].x);
+                    } else {
+                        assert_eq!(slots[0].y + slots[0].h, slots[1].y);
+                    }
+                }
+            }
+        }
+        assert!(Startup::new((0, 1), false).is_none());
+        assert!(Startup::new((1, 2), true).is_none());
     }
 
     #[test]
