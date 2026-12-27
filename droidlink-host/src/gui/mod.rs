@@ -8,6 +8,8 @@ mod color;
 #[cfg(any(windows, test))]
 mod input;
 pub mod layout;
+#[cfg(any(windows, test))]
+mod panes;
 
 #[cfg(windows)]
 mod bench;
@@ -41,7 +43,11 @@ mod win {
     };
     use super::decoder::{DecoderDevice, VideoDecoder};
     use super::layout::{FrameMailbox, PerfHud, percentile};
-    use super::renderer::D3D11Renderer;
+    use super::{
+        decoder::ComMfGuard,
+        panes::{self, Group},
+        renderer::{D3D11Renderer, SharedDevice},
+    };
     use super::{
         input::{self, Feedback, InputQueue},
         native,
@@ -58,6 +64,7 @@ mod win {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HWND;
 
+    #[derive(Clone)]
     enum Mode {
         Live,
         Shm(String),
@@ -65,9 +72,13 @@ mod win {
         Bench { frames: u32 },
     }
 
+    #[derive(Clone)]
     struct GuiOpts {
         adb: Adb,
         display: u32,
+        displays: Vec<u32>,
+        lab_fixed: bool,
+        close_first: Option<u32>,
         jar: Option<String>,
         width: u32,
         height: u32,
@@ -91,6 +102,9 @@ mod win {
             Self {
                 adb: Adb::default(),
                 display: 0,
+                displays: vec![],
+                lab_fixed: false,
+                close_first: None,
                 jar: None,
                 width: 720,
                 height: 1280,
@@ -114,6 +128,9 @@ mod win {
     const GUI_USAGE: &str = "droidpane-gui [options]
   --serial SERIAL        Target ADB device
   --display ID           Android display ID (default 0)
+  --displays 0,2         Independent live windows or a concurrent --bench
+  --lab-fixed            Require a fixed-size 720p/1080p private color fixture
+  --lab-close-first N    Send WM_CLOSE to the first hidden lab HWND after N s
   --jar FILE             Use an external droidlink-agent.jar
   --width PX             Video width (default 720)
   --height PX            Video height (default 1280)
@@ -151,10 +168,23 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         i += 1;
                         o.adb.serial = Some(args.get(i).context("missing --serial value")?.clone());
                     }
+                    "--displays" => {
+                        ensure!(o.displays.is_empty(), "choose --display or --displays once");
+                        i += 1;
+                        o.displays = panes::displays(args.get(i).context("missing display list")?)?;
+                        o.display = o.displays[0];
+                    }
+                    "--lab-fixed" => o.lab_fixed = true,
+                    "--lab-close-first" => {
+                        i += 1;
+                        o.close_first = Some(args.get(i).context("missing close time")?.parse()?);
+                    }
                     "--display" => {
+                        ensure!(o.displays.is_empty(), "choose --display or --displays once");
                         i += 1;
                         o.display = args.get(i).context("missing --display value")?.parse()?;
                         ensure!(o.display <= i32::MAX as u32, "invalid display");
+                        o.displays.push(o.display);
                     }
                     "--jar" => {
                         i += 1;
@@ -242,6 +272,26 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 }
                 i += 1;
             }
+            if o.displays.is_empty() {
+                o.displays.push(o.display);
+            }
+            ensure!(
+                o.displays.len() == 1 || matches!(o.mode, Mode::Live | Mode::Bench { .. }),
+                "multiple displays require live or bench mode"
+            );
+            ensure!(
+                !o.lab_fixed || o.lab_bars,
+                "--lab-fixed requires --lab-bars"
+            );
+            if let Some(t) = o.close_first {
+                ensure!(
+                    o.lab_bars
+                        && o.displays.len() >= 2
+                        && t >= 2
+                        && o.live_seconds.is_some_and(|n| t < n.saturating_sub(1)),
+                    "invalid close time or missing timed multi-display lab"
+                );
+            }
             ensure!(
                 (64..=8192).contains(&o.width)
                     && (64..=8192).contains(&o.height)
@@ -264,7 +314,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             );
             ensure!(
                 !o.lab_bars
-                    || (o.display > 0
+                    || (!o.displays.contains(&0)
                         && o.live_seconds.is_some()
                         && o.hidden
                         && matches!(o.mode, Mode::Live)),
@@ -274,6 +324,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 o.lab_bars || (!o.lab_controls && o.lab_drop.is_none()),
                 "lab actions require --lab-bars"
             );
+            ensure!(
+                o.lab_drop.is_none() || o.displays.len() == 1,
+                "one target for the lab file"
+            );
             Ok(Some(o))
         }
     }
@@ -282,8 +336,72 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let Some(opts) = GuiOpts::parse(args)? else {
             return Ok(());
         };
+        let _mf = ComMfGuard::new()?;
+        let count = opts.displays.len();
+        let gpu = SharedDevice::new(count)?;
+        let group = Group::new(count);
+        let fixture = if let Mode::Bench { frames } = opts.mode {
+            Some(super::bench::Fixture::new(
+                opts.codec,
+                opts.width,
+                opts.height,
+                frames,
+                count,
+            )?)
+        } else {
+            None
+        };
+        let run = |index: usize| -> Result<()> {
+            let mut local = opts.clone();
+            local.display = opts.displays[index];
+            let result = run_window(&local, &gpu, &group, index, fixture.as_ref());
+            group.close(index);
+            eprintln!(
+                "window_closed display={} ok={}",
+                local.display,
+                result.is_ok()
+            );
+            result.with_context(|| format!("display {}", local.display))
+        };
+        if count == 1 {
+            run(0)?;
+        } else {
+            thread::scope(|scope| -> Result<()> {
+                let handles = (0..count)
+                    .map(|i| scope.spawn(move || run(i)))
+                    .collect::<Vec<_>>();
+                let mut errors = Vec::new();
+                for job in handles {
+                    match job.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => errors.push(format!("{e:#}")),
+                        Err(_) => errors.push("window thread stopped unexpectedly".into()),
+                    }
+                }
+                ensure!(errors.is_empty(), "{}", errors.join(", "));
+                Ok(())
+            })?;
+        }
+        gpu.verify()?;
+        if matches!(opts.mode, Mode::Demo { .. }) {
+            return Ok(());
+        }
+        group.report(
+            &opts.displays,
+            opts.close_first.is_some(),
+            fixture.is_some(),
+        )
+    }
+
+    fn run_window(
+        opts: &GuiOpts,
+        gpu: &SharedDevice,
+        group: &Group,
+        index: usize,
+        fixture: Option<&super::bench::Fixture>,
+    ) -> Result<()> {
         match &opts.mode {
-            Mode::Demo { seconds } => demo(&opts, *seconds),
+            Mode::Demo { seconds } => demo(opts, gpu, *seconds),
             Mode::Bench { frames } => {
                 let (w, h) = if opts.hidden {
                     (opts.width, opts.height)
@@ -292,6 +410,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 };
                 let win = Window::create("DroidPane • Video benchmark", w, h, opts.hidden, false)?;
                 super::bench::run(
+                    gpu,
+                    fixture.context("missing fixture")?,
+                    group,
+                    index,
+                    opts.display,
                     win.0,
                     opts.decoder,
                     opts.codec,
@@ -303,7 +426,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     pump_messages,
                 )
             }
-            Mode::Live | Mode::Shm(_) => viewer(&opts),
+            Mode::Live | Mode::Shm(_) => viewer(opts, gpu, group, index),
         }
     }
 
@@ -335,7 +458,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         }
     }
 
-    fn demo(opts: &GuiOpts, seconds: Option<f64>) -> Result<()> {
+    fn demo(opts: &GuiOpts, gpu: &SharedDevice, seconds: Option<f64>) -> Result<()> {
         let win = Window::create(
             "DroidPane • D3D11",
             opts.width,
@@ -345,7 +468,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         )?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
-        let mut renderer = D3D11Renderer::new(hwnd, w, h, opts.vsync)?;
+        let mut renderer = D3D11Renderer::new(gpu, hwnd, w, h, opts.vsync)?;
         let mut hud = PerfHud::new(240);
         let start = Instant::now();
         let mut last_title = start;
@@ -794,7 +917,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             }
         }
     }
-    fn viewer(opts: &GuiOpts) -> Result<()> {
+    fn viewer(opts: &GuiOpts, gpu: &SharedDevice, group: &Group, index: usize) -> Result<()> {
         let live = matches!(opts.mode, Mode::Live);
         let pinned = live.then(|| opts.adb.pinned()).transpose()?;
         if opts.lab_bars {
@@ -809,7 +932,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let win = Window::create("DroidPane", opts.width, opts.height, opts.hidden, live)?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
-        let mut renderer = D3D11Renderer::new(hwnd, w, h, opts.vsync)?;
+        let mut renderer = D3D11Renderer::new(gpu, hwnd, w, h, opts.vsync)?;
         let frames = Mailbox::new();
         let device = renderer.decoder_device(opts.zero_copy);
         let choice = opts.decoder;
@@ -879,7 +1002,22 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut direct = 0u64;
         let mut uploaded = 0u64;
         let mut bgra = 0u64;
+        let mut last_present = None;
+        let mut max_gap = 0;
+        let mut progress = Instant::now();
         loop {
+            if index == 0
+                && opts
+                    .close_first
+                    .is_some_and(|n| start.elapsed() >= Duration::from_secs(u64::from(n)))
+            {
+                window::close_lab(hwnd)?;
+                println!(
+                    "lab_close display={} frames={} action=WM_CLOSE",
+                    opts.display,
+                    hud.total_frames()
+                );
+            }
             let (quit, resize) = pump_messages();
             if quit
                 || control::cancelled()
@@ -910,6 +1048,12 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         active = Some(p.generation);
                         first = false;
                         generations += 1;
+                        if opts.lab_fixed {
+                            ensure!(
+                                (p.frame.width, p.frame.height) == (opts.width, opts.height),
+                                "unexpected fixed display size"
+                            );
+                        }
                         if opts.lab_bars {
                             sample_at = Some(Instant::now() + Duration::from_millis(450));
                         }
@@ -938,6 +1082,22 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         sample_at = None;
                     }
                     let t = renderer.present_frame(&p.frame)?;
+                    group.presented(index);
+                    let now = Instant::now();
+                    if let Some(last) = last_present {
+                        max_gap = max_gap.max(now.duration_since(last).as_micros());
+                    }
+                    last_present = Some(now);
+                    if opts.displays.len() > 1 && progress.elapsed() >= Duration::from_secs(1) {
+                        println!(
+                            "present display={} seconds={:.3} frames={} path={} max_gap_us={max_gap}",
+                            opts.display,
+                            start.elapsed().as_secs_f64(),
+                            hud.total_frames() + 1,
+                            renderer.path()
+                        );
+                        progress = now;
+                    }
                     window::viewport(
                         renderer.last_viewport(),
                         p.source.native_width,
@@ -1023,7 +1183,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let elapsed = start.elapsed().as_secs_f64();
         drop(workers);
         println!(
-            "viewer frames={} generations={generations} seconds={elapsed:.3} fps={:.3} direct={direct} upload={uploaded} bgra={bgra} dropped={} decoder={label} path={} e2e_samples={} e2e_p50_us={} e2e_p95_us={} e2e_p99_us={}",
+            "viewer frames={} generations={generations} seconds={elapsed:.3} fps={:.3} direct={direct} upload={uploaded} bgra={bgra} dropped={} decoder={label} path={} e2e_samples={} e2e_p50_us={} e2e_p95_us={} e2e_p99_us={} display={} max_gap_us={max_gap}",
             hud.total_frames(),
             hud.total_frames() as f64 / elapsed.max(1e-6),
             frames.dropped(),
@@ -1031,7 +1191,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             recent.len(),
             percentile(&recent, 0.50),
             percentile(&recent, 0.95),
-            percentile(&recent, 0.99)
+            percentile(&recent, 0.99),
+            opts.display
         );
         if opts.lab_bars {
             if let Some(rx) = &events {
@@ -1053,7 +1214,12 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 "lab_result generations={generations} probes={probes} bad_colors={bad_colors}"
             );
             ensure!(
-                probes >= 4 && probes == generations && bad_colors == 0,
+                (if opts.lab_fixed {
+                    probes == 1
+                } else {
+                    probes >= 4
+                }) && probes == generations
+                    && bad_colors == 0,
                 "missing lab generation or color mismatch"
             );
         }

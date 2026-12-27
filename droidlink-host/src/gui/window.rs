@@ -504,6 +504,16 @@ pub fn client(hwnd: HWND) -> Result<(u32, u32)> {
         (r.bottom - r.top).max(0) as u32,
     ))
 }
+pub fn close_lab(hwnd: HWND) -> Result<()> {
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "refusing to close visible window"
+    );
+    unsafe {
+        SendMessageW(hwnd, WM_CLOSE, None, None);
+    }
+    Ok(())
+}
 pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
     let mut msg = MSG::default();
     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {

@@ -3,11 +3,18 @@
 //! from the surfaces that the renderer actually consumed.
 use super::color::PATCHES;
 use super::decoder::{Codec, ColorSpace, DecodedFrame, DecoderChoice, create_decoder};
-use super::renderer::D3D11Renderer;
+use super::{
+    panes::Group,
+    renderer::{D3D11Renderer, SharedDevice},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Instant;
+use std::{
+    sync::{Condvar, Mutex},
+    time::Duration,
+};
 use windows::Win32::Foundation::{FILETIME, HWND, RECT};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -280,8 +287,48 @@ fn percentiles(label: &str, times: &mut [u64]) -> String {
     )
 }
 
+/// Generate one fixture before starting the render threads. Wait only at the
+/// starting line, with a deadline if one of the windows failed to initialize.
+pub struct Fixture {
+    aus: Vec<Vec<u8>>,
+    encoder: &'static str,
+    pending: Mutex<usize>,
+    start: Condvar,
+}
+impl Fixture {
+    pub fn new(codec: Codec, width: u32, height: u32, frames: u32, windows: usize) -> Result<Self> {
+        let (aus, encoder) = encode(codec, width, height, frames + WARMUP)?;
+        Ok(Self {
+            aus,
+            encoder,
+            pending: Mutex::new(windows),
+            start: Condvar::new(),
+        })
+    }
+
+    fn ready(&self) -> Result<()> {
+        let mut n = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.start.notify_all();
+        } else {
+            let (count, _) = self
+                .start
+                .wait_timeout_while(n, Duration::from_secs(10), |n| *n > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            ensure!(*count == 0, "another benchmark window did not initialize");
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    gpu: &SharedDevice,
+    fixture: &Fixture,
+    panes: &Group,
+    index: usize,
+    display: u32,
     hwnd: HWND,
     choice: DecoderChoice,
     codec: Codec,
@@ -300,12 +347,13 @@ pub fn run(
         (1..=10_000).contains(&frames),
         "invalid benchmark frame count"
     );
-    let (aus, encoder) = encode(codec, width, height, frames + WARMUP)?;
+    let (aus, encoder) = (&fixture.aus, fixture.encoder);
     let mut client = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut client)?;
     }
     let mut renderer = D3D11Renderer::new(
+        gpu,
         hwnd,
         client.right.max(1) as u32,
         client.bottom.max(1) as u32,
@@ -320,6 +368,7 @@ pub fn run(
     )?;
     let mut stats = Stats::default();
     let mut sent = Vec::with_capacity(aus.len());
+    fixture.ready()?;
     for (i, au) in aus.iter().enumerate() {
         let (quit, resize) = pump();
         ensure!(!quit, "benchmark cancelled");
@@ -332,10 +381,12 @@ pub fn run(
             .with_context(|| format!("benchmark decoding input {i}"))?
         {
             stats.record(&mut renderer, frame, &sent, (width, height))?;
+            panes.presented(index);
         }
     }
     for frame in decoder.flush()? {
         stats.record(&mut renderer, frame, &sent, (width, height))?;
+        panes.presented(index);
     }
     let (start, cpu0) = stats
         .start
@@ -359,7 +410,7 @@ pub fn run(
             "bench decoder={} renderer={} codec={} size={}x{} viewport={}x{} encoder={} requested={} path={} ",
             "encoded={frames} rendered={} warmup={WARMUP} direct={} upload={} bgra={} vsync={vsync} ",
             "elapsed_s={elapsed:.6} total_fps={:.2} cpu_pct={:.3} cpu_core_pct={cpu_core:.3} cpu_scope=host logical_cpus={cores} ",
-            "{} {} {} {} pts_samples={} color_ok={}"
+            "{} {} {} {} pts_samples={} color_ok={} display={display}"
         ),
         decoder.name(),
         renderer.label(),
@@ -387,6 +438,7 @@ pub fn run(
         percentiles("e2e", &mut stats.end_to_end),
         stats.end_to_end.len(),
         stats.color_ok,
+        display = display,
         frames = frames,
         WARMUP = WARMUP,
         vsync = vsync,

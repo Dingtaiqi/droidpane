@@ -11,7 +11,6 @@ use anyhow::{Context, Result, ensure};
 use capture::{Snapshot, Source};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -97,9 +96,18 @@ pub struct D3D11Renderer {
     _mf: ComMfGuard,
 }
 
-impl D3D11Renderer {
-    pub fn new(hwnd: HWND, client_w: u32, client_h: u32, vsync: bool) -> Result<Self> {
-        let mf = ComMfGuard::new()?;
+/// Created on the coordinator MTA and kept alive until every HWND and MFT
+/// worker has terminated. D3D11 protects context calls, never the message loop,
+/// socket reads, swap-chain waits or independent per-processor state.
+pub struct SharedDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    driver_label: &'static str,
+    decoder: Option<DecoderDevice>,
+}
+
+impl SharedDevice {
+    pub fn new(windows: usize) -> Result<Self> {
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -160,24 +168,60 @@ impl D3D11Renderer {
 
         let device = device.context("missing ID3D11Device")?;
         let context = context.context("missing ID3D11DeviceContext")?;
-        let mut device_for_decoder = None;
-        if driver_label == "d3d11-hw"
+        let protected = context
+            .cast::<ID3D11Multithread>()
+            .or_else(|_| device.cast())
+            .is_ok_and(|mt| unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+                mt.GetMultithreadProtected().as_bool()
+            });
+        ensure!(
+            windows == 1 || protected,
+            "shared context cannot enable ID3D11Multithread"
+        );
+        let decoder = if protected
+            && driver_label == "d3d11-hw"
             && device.cast::<ID3D11VideoDevice>().is_ok()
             && context.cast::<ID3D11VideoContext>().is_ok()
-            && let Ok(mt) = context
-                .cast::<ID3D11Multithread>()
-                .or_else(|_| device.cast())
         {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-            if unsafe { mt.GetMultithreadProtected() }.as_bool() {
-                device_for_decoder = Some(DecoderDevice {
-                    device: device.clone(),
-                    disabled: Arc::new(AtomicBool::new(false)),
-                });
-            }
-        }
+            DecoderDevice::new(&device)
+                .map_err(|err| {
+                    eprintln!("DXGI manager unavailable: {err:#}");
+                })
+                .ok()
+        } else {
+            None
+        };
+        println!(
+            "gpu_pool windows={windows} devices=1 managers={} driver={driver_label} multithread={protected}",
+            u8::from(decoder.is_some())
+        );
+        Ok(Self {
+            device,
+            context,
+            driver_label,
+            decoder,
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        unsafe { self.device.GetDeviceRemovedReason() }.context("shared D3D11 device was removed")
+    }
+}
+
+impl D3D11Renderer {
+    pub fn new(
+        gpu: &SharedDevice,
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        vsync: bool,
+    ) -> Result<Self> {
+        let mf = ComMfGuard::new()?;
+        let device = gpu.device.clone();
+        let context = gpu.context.clone();
+        let driver_label = gpu.driver_label;
+        let device_for_decoder = gpu.decoder.as_ref().map(DecoderDevice::for_window);
         let dxgi_dev: IDXGIDevice = device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter()? };
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
@@ -223,6 +267,10 @@ impl D3D11Renderer {
                 .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
                 .context("CreateSwapChainForHwnd failed")?
         };
+        // Check the swap chain too. The decoder separately verifies every
+        // leased texture against this device before publishing a GPU surface.
+        let actual: ID3D11Device = unsafe { swapchain.GetDevice()? };
+        ensure!(actual == device, "unexpected swap chain device");
         let waitable = if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
             unsafe {
                 let _ = sc2.SetMaximumFrameLatency(1);
