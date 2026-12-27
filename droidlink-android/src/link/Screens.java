@@ -9,6 +9,7 @@ import static link.Wire.*;
  * own mirror back into the display set. The source ID is never substituted. */
 final class Screens {
     static final String LAB_PREFIX="DroidPaneLab-";
+    static String codecName(String socket){return LAB_PREFIX+socket+"-codec";}
     static final class Mode {
         final int width,height,rotation;
         final String identity,name;
@@ -18,6 +19,7 @@ final class Screens {
             width=w;height=h;rotation=r;identity=id;this.name=name;
         }
         boolean lab(){return name!=null && name.startsWith(LAB_PREFIX);}
+        boolean codecBars(){return lab() && name.matches(LAB_PREFIX+"dl-[0-9a-f]{32}-codec");}
         boolean sameSource(Mode current){
             return current!=null && Objects.equals(identity,current.identity)
                     && (identity!=null && !lab() && !current.lab() || Objects.equals(name,current.name));
@@ -69,6 +71,14 @@ final class Screens {
                 // Older display APIs can still report changes of name or geometry.
             }
             return new Mode(w,h,c.getField("rotation").getInt(d),identity,name);
+        }
+        void requireCodecLab(int id,String name) throws Exception {
+            Object d=info.invoke(manager,id);
+            check(id>0 && d!=null,"lab display unavailable");
+            Class<?> c=d.getClass();
+            check(c.getField("displayId").getInt(d)==id && c.getField("ownerUid").getInt(d)==2000
+                    && (c.getField("flags").getInt(d)&android.view.Display.FLAG_PRIVATE)!=0
+                    && name.equals(c.getField("name").get(d)),"invalid lab display");
         }
         Map<Integer,Mode> snapshot() throws ReflectiveOperationException {
             Map<Integer,Mode> result=new TreeMap<>();

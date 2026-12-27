@@ -28,7 +28,8 @@ final class Input implements Controls.Target {
         eventDisplay=InputEvent.class.getMethod("getDisplayId");
     }
     private void verify(int display) throws Exception {
-        check(boundDisplay==display && initial.sameSource(reader.source(display)),"input display changed");
+        check(!initial.codecBars() && boundDisplay==display && initial.sameSource(reader.source(display)),
+                "input display changed or disabled");
     }
     private void dispatch(Gesture g,int display,boolean paced) throws Exception {
         check(!initial.lab(),"touch is disabled on test displays");

@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
 import static link.Wire.*;
 
 final class Capture {
-    static void stream(Wire w, Frame request) throws Exception {
+    static void stream(Wire w,Frame request) throws Exception {
         ByteBuffer b=ByteBuffer.wrap(request.data);
         int width=b.getInt(),height=b.getInt(),fps=b.getInt(),bps=b.getInt(),
             seconds=b.getInt(),codec=b.getInt();
@@ -20,6 +20,8 @@ final class Capture {
         c.screens=new Screens(request.display,width,height);
         c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime,codec==1);
         c.poll(w);
+        Screens.Mode initial=c.screens.source();
+        if(initial!=null && initial.codecBars())c.lab=initial;
         while(c.video.running()){
             Screens.Mode mode=c.screens.source();
             if(mode==null){
@@ -27,12 +29,18 @@ final class Capture {
                 c.poll(w);
                 continue;
             }
+            if(c.lab!=null){
+                check(c.lab.sameSource(mode),"lab source changed");
+                c.reader.requireCodecLab(request.display,c.lab.name);
+                LabChannel.verify(c.lab.name,request.display);
+            } else check(!mode.codecBars(),"unexpected lab source");
             int[] size=mode.encoded(width,height);
             c.capture(w,request.display,size[0],size[1],fps,bps,codec);
         }
         c.video.end();
     }
 
+    private Screens.Mode lab;
     private Screens.Reader reader;
     private Screens screens;
     private VideoOutput video;
@@ -70,19 +78,24 @@ final class Capture {
         MediaCodec encoder=MediaCodec.createByCodecName(name);
         Surface surface=null;
         VirtualDisplay mirror=null;
+        CodecBars bars=null;
         try {
             encoder.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface=encoder.createInputSurface();
-            mirror=(VirtualDisplay)DisplayManager.class.getMethod("createVirtualDisplay",
-                String.class,int.class,int.class,int.class,Surface.class)
-                .invoke(null,"DroidLink",width,height,display,surface);
-            check(mirror!=null,"mirror unavailable");
+            if(poll(w))return;
+            if(lab==null){
+                mirror=(VirtualDisplay)DisplayManager.class.getMethod("createVirtualDisplay",
+                    String.class,int.class,int.class,int.class,Surface.class)
+                    .invoke(null,"DroidLink",width,height,display,surface);
+                check(mirror!=null,"mirror unavailable");
+            } else bars=new CodecBars(surface,width,height,fps);
             encoder.start();
+            if(poll(w))return;
             video.configuration(screens.source(),width,height);
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             while(video.running()){
                 if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w)) return;
-                int idx=encoder.dequeueOutputBuffer(info,50000);
+                int idx=encoder.dequeueOutputBuffer(info,bars==null?50000:bars.draw());
                 long encodedUs=System.nanoTime()/1000;
                 if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
                     MediaFormat output=encoder.getOutputFormat();
@@ -98,7 +111,10 @@ final class Capture {
                 } finally {encoder.releaseOutputBuffer(idx,false);}
             }
         } finally {
-            try {if(mirror!=null)mirror.release();}
+            try {
+                if(bars!=null)bars.close();
+                if(mirror!=null)mirror.release();
+            }
             finally { try {if(surface!=null)surface.release();} finally { encoder.release(); } }
         }
     }

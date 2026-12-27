@@ -32,14 +32,16 @@ import static link.Wire.check;
  */
 public final class DisplayLab {
     private static final int WIDTH=540, HEIGHT=960, DPI=200;
-    private static final int[] COLORS={Color.BLACK,Color.WHITE,Color.RED,Color.GREEN,Color.BLUE,0xff808080};
+    static final int[] COLORS={Color.BLACK,Color.WHITE,Color.RED,Color.GREEN,Color.BLUE,0xff808080};
     private final Handler ui=new Handler(Looper.getMainLooper());
     private final String name;
+    private final boolean codecBars;
     private final int duration;
     private VirtualDisplay screen;
     private ImageReader sink;
     private WindowManager windows;
     private Screens.Reader displays;
+    private LabChannel channel;
     private Bars bars;
     private int display=-1,frames,verified,phase;
     private boolean ownFocus,ended;
@@ -47,8 +49,9 @@ public final class DisplayLab {
     private String step="context";
     private Screens.Mode last;
 
-    private DisplayLab(String socket,int seconds){
-        name=Screens.LAB_PREFIX+socket;
+    private DisplayLab(String socket,int seconds,boolean codecBars){
+        this.codecBars=codecBars;
+        name=codecBars?Screens.codecName(socket):Screens.LAB_PREFIX+socket;
         duration=seconds*1000;
     }
 
@@ -113,7 +116,7 @@ public final class DisplayLab {
         int flags=DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                 |flag(DisplayManager.class,"VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL")
                 |flag(DisplayManager.class,"VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH");
-        int focus=focusFlags(shell);
+        int focus=codecBars?0:focusFlags(shell);
         if(focus!=0){
             try {screen=dm.createVirtualDisplay(name,WIDTH,HEIGHT,DPI,sink.getSurface(),flags|focus);}
             catch(SecurityException | IllegalArgumentException denied){log("LAB_LIMIT capability=focus");}
@@ -134,6 +137,13 @@ public final class DisplayLab {
         int local=flag(Display.class,"FLAG_STEAL_TOP_FOCUS_DISABLED");
         ownFocus=focus!=0 && own!=0 && local!=0 && (d.getFlags()&(own|local))==(own|local);
         displays=new Screens.Reader();
+        if(codecBars){
+            step="metadata";
+            displays.requireCodecLab(display,name);
+            channel=new LabChannel(name,display);
+            ui.post(this::tick);
+            return;
+        }
         step="window_runtime";
         initWindowRuntime();
         step="window_context";
@@ -203,7 +213,7 @@ public final class DisplayLab {
         try(Image frame=reader.acquireLatestImage()){
             if(frame==null)return;
             frames++;
-            if(matches(frame))verified++;
+            if(!codecBars && matches(frame))verified++;
         } catch(Throwable failure){fail(failure);}
     }
 
@@ -238,10 +248,10 @@ public final class DisplayLab {
         try {
             check(screen.getDisplay().isValid() && screen.getDisplay().getDisplayId()==display
                     && name.equals(screen.getDisplay().getName()),"display lost");
-            bars.invalidate();
+            if(!codecBars)bars.invalidate();
             if(start!=0 && elapsed()>=duration){finish("ok");return;}
             if(start!=0 && phase<3 && elapsed()>=(phase+1)*duration/4)request(phase+1);
-            if(verified>0 && bars.isAttachedToWindow() && bars.getDisplay().getDisplayId()==display){
+            if(codecBars || verified>0 && bars.isAttachedToWindow() && bars.getDisplay().getDisplayId()==display){
                 Screens.Mode mode=displays.source(display);
                 check(mode!=null,"missing display metadata");
                 if(last==null || last.width!=mode.width || last.height!=mode.height || last.rotation!=mode.rotation){
@@ -250,6 +260,7 @@ public final class DisplayLab {
                     last=mode;
                     log((initial?"LAB_READY":"LAB_STATE")+" display="+display+" width="+mode.width
                             +" height="+mode.height+" rotation="+mode.rotation+" name="+name
+                            +" source="+(codecBars?"codec-bars":"window")
                             +" keys="+(ownFocus && bars.hasWindowFocus()?1:0)+" scroll="+(ownFocus?1:0)
                             +" phase="+phase+" elapsedMs="+elapsed());
                     step="running";
@@ -296,6 +307,8 @@ public final class DisplayLab {
         if(ended)return;
         ended=true;
         ui.removeCallbacksAndMessages(null);
+        try {if(channel!=null)channel.close();}
+        catch(java.io.IOException failure){result="channel_cleanup";}
         try {if(bars!=null && bars.isAttachedToWindow())windows.removeViewImmediate(bars);}
         catch(RuntimeException failure){result="window_cleanup";}
         try {if(screen!=null)screen.release();}
@@ -303,7 +316,8 @@ public final class DisplayLab {
         try {if(sink!=null)sink.close();}
         catch(RuntimeException failure){result="sink_cleanup";}
         log("LAB_RESULT display="+display+" status="+result+" elapsedMs="+elapsed()
-                +" frames="+frames+" verified="+verified+" keyDown="+(bars==null?0:bars.keyDown)
+                +" source="+(codecBars?"codec-bars":"window")+" frames="+frames+" verified="+verified
+                +" keyDown="+(bars==null?0:bars.keyDown)
                 +" keyUp="+(bars==null?0:bars.keyUp)+" scroll="+(bars==null?0:bars.scroll)
                 +" touch="+(bars==null?0:bars.touch));
         System.exit("ok".equals(result)?0:1);
@@ -311,7 +325,8 @@ public final class DisplayLab {
 
     public static void main(String[] args) throws Exception {
         check(android.os.Process.myUid()==2000,"shell UID required");
-        check(args.length==2 && args[0].matches("dl-[0-9a-f]{32}"),"invalid lab name");
+        boolean codecBars=args.length==3 && args[2].equals("--codec-bars");
+        check((args.length==2 || codecBars) && args[0].matches("dl-[0-9a-f]{32}"),"invalid lab name");
         String socket=args[0];
         Runtime.getRuntime().addShutdownHook(new Thread(()->Agent.cleanup(socket)));
         Thread watchdog=new Thread(()->{
@@ -324,7 +339,7 @@ public final class DisplayLab {
         int seconds=Integer.parseInt(args[1]);
         check(seconds>=4 && seconds<=52 && Build.VERSION.SDK_INT>=31,"expected 4..52 seconds, Android 12+");
         if(Looper.getMainLooper()==null)Looper.prepareMainLooper();
-        DisplayLab lab=new DisplayLab(socket,seconds);
+        DisplayLab lab=new DisplayLab(socket,seconds,codecBars);
         try {lab.create();Looper.loop();}
         catch(Throwable failure){lab.fail(failure);}
         finally {Agent.cleanup(socket);}
