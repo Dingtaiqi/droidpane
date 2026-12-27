@@ -195,6 +195,12 @@ mod tests {
     }
     #[test]
     fn slew_signed_phase_and_integral_stay_bounded() {
+        // A full buffer and a nearly empty one drive opposite saturated
+        // commands. The slew limit must still hold on the first callback.
+        for (queued, expected) in [(60_000, 240), (10_000, -240)] {
+            let mut s = Servo::default();
+            assert_eq!(s.correct(queued, None, 0, 10_000), expected);
+        }
         for (skew, sign) in [(30_000, -1), (-30_000, 1)] {
             let mut s = Servo::default();
             let mut ppm = 0;

@@ -67,9 +67,13 @@ mod tests {
         q.push(1, due, 1);
         assert_eq!(q.wait(now), Duration::from_millis(3));
         assert_eq!(q.take(now), None);
-        q.push(2, due, 2);
-        assert_eq!(q.take(due), Some(2));
+        let next = due + Duration::from_millis(2);
+        q.push(2, next, 2);
+        // Even when the old frame is already due, it belongs to the
+        // previous decoder generation and must never reach Present.
+        assert_eq!(q.take(due), None);
         assert_eq!(q.skipped, 1);
+        assert_eq!(q.take(next), Some(2));
         for i in 3..8 {
             q.push(2, due, i);
         }

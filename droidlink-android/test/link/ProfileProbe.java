@@ -86,6 +86,8 @@ final class ProfileProbe {
             check(first.getInt()==4000000 && !first.hasRemaining(),"profile acknowledged before start");
             stream.reset();
             commands.started(screens,video,960,540);
+            check(commands.bitrate()==2000000 && commands.desired().bps==2000000,
+                    "accepted profile did not retain its bitrate");
             check(!screens.update(wire,Map.of(ID,mode)),"fake display event");
             video.buffer(ByteBuffer.wrap(new byte[]{1}),0,1,1,7,8);
             ByteBuffer next=ByteBuffer.wrap(stream.toByteArray());
@@ -104,6 +106,8 @@ final class ProfileProbe {
                     "failed codec was accepted");
             check(commands.desired().width==960 && commands.bitrate()==1600000,"lost previous ABR settings");
             commands.started(screens,video,960,540);
+            check(commands.bitrate()==1600000 && commands.desired().bps==2000000,
+                    "rollback did not preserve current rate and ceiling");
             next=ByteBuffer.wrap(stream.toByteArray());
             header(next,BITRATE_STATUS,2,4);check(next.getInt()==0,"profile ceiling ignored");
             header(next,BITRATE_STATUS,3,4);check(next.getInt()==1600000,"ABR not applied");
@@ -121,6 +125,8 @@ final class ProfileProbe {
             commands.receive(original);
             check(commands.apply(OK) && commands.prepare(()->{}),"cannot restore original profile");
             commands.started(screens,video,1920,1080);
+            check(commands.bitrate()==INITIAL.bps && commands.desired().bps==INITIAL.bps,
+                    "restoring the original profile changed its bitrate");
             next=ByteBuffer.wrap(stream.toByteArray());
             status(next,original,true);config(next,1,1920,1080);
             check(!next.hasRemaining(),"restore artifacts");
