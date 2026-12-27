@@ -35,7 +35,19 @@ public class ScreenProbe {
     public static final class WithFilter {
         public int[] getDisplayIds(boolean all){return all?new int[]{0,17,21}:new int[]{0,17};}
     }
+    static void inputSource() {
+        Screens.Mode lab=new Screens.Mode(540,960,0,"one",Screens.LAB_PREFIX+"a");
+        check(lab.lab(),"lab unrecognized");
+        check(lab.sameSource(new Screens.Mode(960,540,1,"one",lab.name)),"rotation changed target");
+        check(!lab.sameSource(null),"lost source accepted");
+        check(!lab.sameSource(new Screens.Mode(540,960,0,"two",lab.name)),"reused ID accepted");
+        check(!lab.sameSource(new Screens.Mode(540,960,0,"one","other")),"lab escaped");
+        check(!new Screens.Mode(540,960,0,null,"other").sameSource(
+                new Screens.Mode(540,960,0,null,lab.name)),"renamed source accepted");
+    }
     public static void main(String[] a) throws Exception{
+        inputSource();
+        System.out.println("display input identity, removal, reuse and lab isolation PASS");
         check(Arrays.equals(Screens.activeIds(new Simple()),new int[]{0,17}),"simple enumeration");
         check(Arrays.equals(Screens.activeIds(new WithFilter()),new int[]{0,17}),"filtered enumeration");
         System.out.println("display enumeration overloads PASS");

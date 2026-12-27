@@ -8,11 +8,20 @@ import static link.Wire.*;
 /** Poll the source displays independently of the encoder. Never feed our
  * own mirror back into the display set. The source ID is never substituted. */
 final class Screens {
+    static final String LAB_PREFIX="DroidPaneLab-";
     static final class Mode {
         final int width,height,rotation;
-        final String identity;
+        final String identity,name;
         Mode(int w,int h,int r){this(w,h,r,null);}
-        Mode(int w,int h,int r,String id){width=w;height=h;rotation=r;identity=id;}
+        Mode(int w,int h,int r,String id){this(w,h,r,id,null);}
+        Mode(int w,int h,int r,String id,String name){
+            width=w;height=h;rotation=r;identity=id;this.name=name;
+        }
+        boolean lab(){return name!=null && name.startsWith(LAB_PREFIX);}
+        boolean sameSource(Mode current){
+            return current!=null && Objects.equals(identity,current.identity)
+                    && (identity!=null && !lab() && !current.lab() || Objects.equals(name,current.name));
+        }
         int[] encoded(int w,int h){
             // Requested pixel bounds follow source orientation, aligned to 2.
             if((width>height)!=(w>h)){int t=w;w=h;h=t;}
@@ -35,29 +44,42 @@ final class Screens {
         }
     }
 
-    static Map<Integer,Mode> snapshot() throws Exception {
-        Class<?> cls=Class.forName("android.hardware.display.DisplayManagerGlobal");
-        Object manager=cls.getMethod("getInstance").invoke(null);
-        Method info=cls.getMethod("getDisplayInfo",int.class);
-        int[] ids=activeIds(manager);
-        Map<Integer,Mode> result=new TreeMap<>();
-        for(int id:ids){
+    // Retain the binder and reflected method, never a cached DisplayInfo.
+    static final class Reader {
+        private final Object manager;
+        private final Method info;
+        Reader() throws ReflectiveOperationException {
+            Class<?> cls=Class.forName("android.hardware.display.DisplayManagerGlobal");
+            manager=cls.getMethod("getInstance").invoke(null);
+            info=cls.getMethod("getDisplayInfo",int.class);
+        }
+        Mode source(int id) throws ReflectiveOperationException {
             Object d=info.invoke(manager,id);
-            if(d==null)continue;
+            if(d==null)return null;
             Class<?> c=d.getClass();
-            if("DroidLink".equals(c.getField("name").get(d)))continue;
+            String name=(String)c.getField("name").get(d);
+            if("DroidLink".equals(name))return null;
             int w=c.getField("logicalWidth").getInt(d),h=c.getField("logicalHeight").getInt(d);
+            if(w<=0 || h<=0)return null;
             String identity=null;
             try {
                 Object value=c.getField("uniqueId").get(d);
                 if(value instanceof String)identity=(String)value;
             } catch(NoSuchFieldException unavailable) {
-                // Geometry still provides transitions on older display APIs.
+                // Older display APIs can still report changes of name or geometry.
             }
-            if(w>0 && h>0)result.put(id,new Mode(w,h,c.getField("rotation").getInt(d),identity));
+            return new Mode(w,h,c.getField("rotation").getInt(d),identity,name);
         }
-        return result;
+        Map<Integer,Mode> snapshot() throws ReflectiveOperationException {
+            Map<Integer,Mode> result=new TreeMap<>();
+            for(int id:activeIds(manager)){
+                Mode mode=source(id);
+                if(mode!=null)result.put(id,mode);
+            }
+            return result;
+        }
     }
+
     boolean update(Wire wire,Map<Integer,Mode> now) throws Exception {
         Set<Integer> ids=new TreeSet<>(modes.keySet());ids.addAll(now.keySet());
         boolean restart=false;

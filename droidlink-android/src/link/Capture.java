@@ -16,6 +16,7 @@ final class Capture {
             (width|height)%2==0 && fps>=1 && fps<=240 && bps>=64000 &&
             bps<=200000000 && (codec==0||codec==1),"invalid stream config");
         Capture c=new Capture();
+        c.reader=new Screens.Reader();
         c.screens=new Screens(request.display,width,height);
         c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime,codec==1);
         c.poll(w);
@@ -32,6 +33,7 @@ final class Capture {
         c.video.end();
     }
 
+    private Screens.Reader reader;
     private Screens screens;
     private VideoOutput video;
     private long lastPoll;
@@ -39,7 +41,7 @@ final class Capture {
     private boolean poll(Wire w) throws Exception {
         lastPoll=SystemClock.elapsedRealtime();
         video.heartbeat();
-        return screens.update(w,Screens.snapshot());
+        return screens.update(w,reader.snapshot());
     }
 
     private void capture(Wire w,int display,int width,int height,int fps,int bps,int codec) throws Exception {

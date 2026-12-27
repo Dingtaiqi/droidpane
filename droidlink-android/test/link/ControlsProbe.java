@@ -9,7 +9,7 @@ final class ControlsProbe implements Controls.Target {
 
     public void key(int display,int code,int meta) throws Exception {
         if(code==67)throw new IOException("denied");
-        check(display==17 && code==66 && meta==0x1001,"key mismatch");keys++;
+        check(display==17 && (code==66 && meta==0x1001 || code==22 && meta==0),"key mismatch");keys++;
     }
     public String copy(int display) throws Exception {
         if(copies++>0)throw new IOException("private diagnostic");
@@ -44,7 +44,37 @@ final class ControlsProbe implements Controls.Target {
             throw new AssertionError("accepted invalid control");
         } catch(IOException expected){}
     }
+    static void labIsolation() throws Exception {
+        ByteArrayOutputStream output=new ByteArrayOutputStream();
+        Wire wire=new Wire(null,output);
+        ControlsProbe target=new ControlsProbe();
+        Controls controls=new Controls(target,17,true);
+        byte[] home=ByteBuffer.allocate(8).putInt(3).putInt(0).array();
+        byte[] modified=ByteBuffer.allocate(8).putInt(22).putInt(0x1000).array();
+        byte[] plain=ByteBuffer.allocate(8).putInt(22).putInt(0).array();
+        byte[] wheel=ByteBuffer.allocate(16).putInt(144).putInt(450).putInt(-240).putInt(60).array();
+        for(Frame frame:new Frame[]{
+                new Frame(KEY,17,1,0,home),new Frame(KEY,17,2,0,modified),
+                new Frame(COPY,17,3,0,new byte[0]),new Frame(PASTE,17,4,0,new byte[]{97}),
+                new Frame(TEXT,17,5,0,new byte[]{98}),new Frame(KEY,17,6,0,plain),
+                new Frame(SCROLL,17,7,0,wheel),new Frame(CANCEL_TOUCH,17,8,0,new byte[0])}){
+            controls.apply(wire,frame);
+        }
+        ByteBuffer replies=ByteBuffer.wrap(output.toByteArray());
+        for(int seq=1;seq<=8;seq++){
+            int offset=replies.position();
+            int len=seq<=5?4:0;
+            check(replies.get(offset+5)==(seq<=5?REJECTED:ACK) && replies.getInt(offset+8)==17
+                    && replies.getInt(offset+12)==seq && replies.getInt(offset+24)==len,"lab reply");
+            if(len>0)check(replies.getInt(offset+28)==(seq<=2?2:1),"lab rejection reason");
+            replies.position(offset+28+len);
+        }
+        check(!replies.hasRemaining() && target.keys==1 && target.scrolls==1 && target.cancels==1
+                && target.copies==0 && target.typed==0 && target.pasted==0,"lab isolation");
+    }
     public static void main(String[] args) throws Exception {
+        labIsolation();
+        System.out.println("JVM isolated display controls, clipboard rejection and sequence recovery PASS");
         invalid(KEY,17,1,new byte[8]);
         invalid(KEY,17,1,ByteBuffer.allocate(8).putInt(66).putInt(4).array());
         invalid(TEXT,17,1,new byte[]{(byte)0xc3,0x28});

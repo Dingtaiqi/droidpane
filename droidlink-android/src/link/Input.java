@@ -6,20 +6,32 @@ import java.lang.reflect.Method;
 import static link.Wire.*;
 
 final class Input implements Controls.Target {
-    private final Method inject, target;
+    private final Method inject, target, eventDisplay;
+    private final Screens.Reader reader;
+    private final Screens.Mode initial;
+    private final int boundDisplay;
     private final Object manager;
     private long down;
     private MotionEvent last;
 
-    Input() throws Exception {
+    Input(int display) throws Exception {
+        boundDisplay=display;
+        reader=new Screens.Reader();
+        initial=reader.source(display);
+        check(initial!=null,"input display unavailable");
         Class<?> c;
         try { c=Class.forName("android.hardware.input.InputManagerGlobal"); }
         catch(ClassNotFoundException e) { c=Class.forName("android.hardware.input.InputManager"); }
         manager=c.getMethod("getInstance").invoke(null);
         inject=c.getMethod("injectInputEvent",InputEvent.class,int.class);
         target=InputEvent.class.getMethod("setDisplayId",int.class);
+        eventDisplay=InputEvent.class.getMethod("getDisplayId");
+    }
+    private void verify(int display) throws Exception {
+        check(boundDisplay==display && initial.sameSource(reader.source(display)),"input display changed");
     }
     private void dispatch(Gesture g,int display,boolean paced) throws Exception {
+        check(!initial.lab(),"touch is disabled on test displays");
         int n=g.ids.length;
         MotionEvent.PointerProperties[] ps=new MotionEvent.PointerProperties[n];
         MotionEvent.PointerCoords[] cs=new MotionEvent.PointerCoords[n];
@@ -43,8 +55,7 @@ final class Input implements Controls.Target {
         MotionEvent event=MotionEvent.obtain(down,now,action,n,ps,cs,
             0,0,1,1,0,0,InputDevice.SOURCE_TOUCHSCREEN,0);
         try {
-            target.invoke(event,display);
-            check(Boolean.TRUE.equals(inject.invoke(manager,event,1)),"input injection rejected");
+            event(event,display);
             if(last!=null) last.recycle();
             last=g.active.isEmpty()?null:MotionEvent.obtain(event);
         } finally {event.recycle();}
@@ -67,7 +78,9 @@ final class Input implements Controls.Target {
         }
     }
     private void event(InputEvent e,int display) throws Exception {
+        verify(display);
         target.invoke(e,display);
+        check((Integer)eventDisplay.invoke(e)==display,"input display redirection");
         check(Boolean.TRUE.equals(inject.invoke(manager,e,1)),"input rejected");
     }
 
@@ -80,33 +93,35 @@ final class Input implements Controls.Target {
     }
 
     @Override public void text(int display,String s,boolean paste) throws Exception {
-        // Prefer key events for simple typing. An IME commit or an explicit
-        // paste is delivered in one operation, never split into surrogate halves.
-        if(!paste && s.length()<=128 && s.chars().allMatch(c->c>=32 && c<127)){
-            KeyEvent[] keys=KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(s.toCharArray());
-            if(keys!=null && keys.length!=0){
-                for(KeyEvent k:keys)event(k,display);
-                return;
-            }
+        // Simple typing must never change the clipboard as a side effect of
+        // a missing keyboard mapping. Deliver an IME commit or paste atomically.
+        if(!paste && s.chars().allMatch(c->c>=32 && c<127)){
+            KeyCharacterMap keyboard=KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+            check(s.length()<=1024,"key sequence too long");
+            KeyEvent[] keys=keyboard.getEvents(s.toCharArray());
+            check(keys!=null && keys.length!=0,"no keyboard mapping");
+            for(KeyEvent k:keys)event(k,display);
+            return;
         }
+        verify(display);
         Data.putText(s);
+        // Android may silently deny a clipboard write. Never paste a stale clip.
+        check(s.equals(Data.plainText(Data.currentClip())),"clipboard unavailable");
         key(display,KeyEvent.KEYCODE_PASTE,0);
     }
 
     @Override public String copy(int display) throws Exception {
-        android.content.ClipData old=Data.currentClip();
-        long before=old==null?-1:old.getDescription().getTimestamp();
+        verify(display);
+        long before=Data.clipTimestamp();
         key(display,KeyEvent.KEYCODE_COPY,0);
         for(int i=0;i<20;i++){
             SystemClock.sleep(20);
+            verify(display);
+            long after=Data.clipTimestamp();
+            if(after<=0 || after<=before)continue;
             android.content.ClipData clip=Data.currentClip();
-            if(clip==null || clip.getItemCount()==0)continue;
-            CharSequence text=clip.getItemAt(0).getText();
-            if(text==null)continue;
-            boolean changed=old==null || old.getItemCount()==0 ||
-                clip.getDescription().getTimestamp()!=before ||
-                !text.toString().contentEquals(String.valueOf(old.getItemAt(0).getText()));
-            if(changed)return text.toString();
+            check(clip!=null && clip.getDescription().getTimestamp()==after,"clipboard changed");
+            return Data.plainText(clip);
         }
         throw new java.io.IOException("clipboard unavailable or unchanged");
     }
@@ -127,6 +142,7 @@ final class Input implements Controls.Target {
     @Override public void cancel() throws Exception {
         if(last!=null) {
             try {
+                verify(boundDisplay);
                 last.setAction(MotionEvent.ACTION_CANCEL);
                 check(Boolean.TRUE.equals(inject.invoke(manager,last,0)),"cancel rejected");
             } finally {last.recycle();last=null;}
@@ -136,7 +152,7 @@ final class Input implements Controls.Target {
     void runLive(Wire wire, Frame start) throws Exception {
         Gesture g=new Gesture();
         int display=start.display,seq=0;
-        Controls controls=new Controls(this,display);
+        Controls controls=new Controls(this,display,initial.lab());
         wire.empty(ACK,display,0);
         try {
             while(true){

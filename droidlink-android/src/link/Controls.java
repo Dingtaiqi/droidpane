@@ -16,8 +16,12 @@ final class Controls {
     }
     private final Target target;
     private final int display;
+    private final boolean lab;
     private int next=1;
-    Controls(Target target,int display){this.target=target;this.display=display;}
+    Controls(Target target,int display){this(target,display,false);}
+    Controls(Target target,int display,boolean lab){
+        this.target=target;this.display=display;this.lab=lab;
+    }
     private static void reject(Wire w,Frame f,int id) throws IOException {
         w.send(REJECTED,0,f.display,f.seq,0,ByteBuffer.allocate(4).putInt(id).array(),4);
     }
@@ -44,6 +48,13 @@ final class Controls {
                 break;
             case COPY: case CANCEL_TOUCH:break;
             default:throw new IOException("unknown control");
+        }
+        // Lab windows only consume unmodified DPAD directions and wheel events.
+        // Keep rejected requests synchronized without reaching Android services.
+        if(lab && f.type!=SCROLL && f.type!=CANCEL_TOUCH &&
+                !(f.type==KEY && code>=19 && code<=22 && meta==0)){
+            reject(wire,f,f.type==KEY?2:1);
+            return;
         }
         byte[] reply=null;
         try {

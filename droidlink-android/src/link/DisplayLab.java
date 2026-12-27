@@ -39,6 +39,7 @@ public final class DisplayLab {
     private VirtualDisplay screen;
     private ImageReader sink;
     private WindowManager windows;
+    private Screens.Reader displays;
     private Bars bars;
     private int display=-1,frames,verified,phase;
     private boolean ownFocus,ended;
@@ -47,7 +48,7 @@ public final class DisplayLab {
     private Screens.Mode last;
 
     private DisplayLab(String socket,int seconds){
-        name="DroidPaneLab-"+socket;
+        name=Screens.LAB_PREFIX+socket;
         duration=seconds*1000;
     }
 
@@ -63,6 +64,22 @@ public final class DisplayLab {
         Context shell=system.createPackageContext("com.android.shell",0);
         check(shell.getApplicationInfo().uid==android.os.Process.myUid(),"shell context unavailable");
         return shell;
+    }
+
+    // app_process does not receive bindApplication. Some Android releases
+    // require an initialized process-local shared memory object for window
+    // rendering, even when attaching only to a private display. Use a new
+    // empty allocation owned by this process, never the system server's FD.
+    private static void initWindowRuntime() throws Exception {
+        Class<?> memory;
+        try {memory=Class.forName("com.android.internal.os.ApplicationSharedMemory");}
+        catch(ClassNotFoundException unavailable){return;}
+        try {memory.getMethod("getInstance").invoke(null);}
+        catch(java.lang.reflect.InvocationTargetException failure){
+            if(!(failure.getCause() instanceof IllegalStateException))throw failure;
+            Object local=memory.getMethod("create").invoke(null);
+            memory.getMethod("setInstance",memory).invoke(null,local);
+        }
     }
 
     private static int flag(Class<?> cls,String name){
@@ -116,10 +133,15 @@ public final class DisplayLab {
         int own=flag(Display.class,"FLAG_OWN_FOCUS");
         int local=flag(Display.class,"FLAG_STEAL_TOP_FOCUS_DISABLED");
         ownFocus=focus!=0 && own!=0 && local!=0 && (d.getFlags()&(own|local))==(own|local);
-        step="window";
+        displays=new Screens.Reader();
+        step="window_runtime";
+        initWindowRuntime();
+        step="window_context";
         Context context=shell.createWindowContext(d,LayoutParams.TYPE_PRIVATE_PRESENTATION,null);
         check(context.getDisplay().getDisplayId()==display,"window context redirected");
+        step="window_service";
         windows=context.getSystemService(WindowManager.class);
+        step="new_view";
         bars=new Bars(context);
         int windowFlags=LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 |(ownFocus?LayoutParams.FLAG_ALT_FOCUSABLE_IM:LayoutParams.FLAG_NOT_FOCUSABLE);
@@ -128,6 +150,7 @@ public final class DisplayLab {
         p.setTitle(name);
         p.setFitInsetsTypes(0);
         p.windowAnimations=0;
+        step="add_view";
         windows.addView(bars,p);
         step="first_frame";
         ui.postDelayed(()->{if(start==0)finish("no_frame");},4500);
@@ -219,7 +242,7 @@ public final class DisplayLab {
             if(start!=0 && elapsed()>=duration){finish("ok");return;}
             if(start!=0 && phase<3 && elapsed()>=(phase+1)*duration/4)request(phase+1);
             if(verified>0 && bars.isAttachedToWindow() && bars.getDisplay().getDisplayId()==display){
-                Screens.Mode mode=Screens.snapshot().get(display);
+                Screens.Mode mode=displays.source(display);
                 check(mode!=null,"missing display metadata");
                 if(last==null || last.width!=mode.width || last.height!=mode.height || last.rotation!=mode.rotation){
                     boolean initial=last==null;
@@ -236,11 +259,36 @@ public final class DisplayLab {
         } catch(Throwable failure){fail(failure);}
     }
 
+    private static String diagnostic(Throwable failure){
+        // Never print free-form Binder messages, IDs, user strings or package
+        // names. Report only known framework terms useful for the window path.
+        String message=String.valueOf(failure.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        StringBuilder words=new StringBuilder();
+        for(String token:message.split("[^a-z]+")){
+            switch(token){
+                case "unknown": case "no": case "not": case "process": case "registered":
+                case "uid": case "pid": case "window": case "session": case "creating":
+                case "found": case "application": case "token": case "invalid": case "denied":
+                case "permission": case "display": case "allowed": case "calling": case "caller":
+                case "initialized": case "null": case "manager":
+                    if(words.length()!=0)words.append('_');
+                    words.append(token);
+                    if(words.length()>96)return words.toString();
+            }
+        }
+        return words.length()==0?"unspecified":words.toString();
+    }
+
     private void fail(Throwable failure){
         while(failure.getCause()!=null)failure=failure.getCause();
         StackTraceElement[] trace=failure.getStackTrace();
-        String where=trace.length==0?"unknown":trace[0].getClassName()+"."+trace[0].getMethodName();
-        log("LAB_ERROR step="+step+" class="+failure.getClass().getName()+" where="+where);
+        StringBuilder where=new StringBuilder();
+        for(int i=0;i<Math.min(trace.length,10);i++){
+            if(i!=0)where.append(',');
+            where.append(trace[i].getClassName()).append('.').append(trace[i].getMethodName());
+        }
+        log("LAB_ERROR step="+step+" class="+failure.getClass().getName()
+                +" reason="+diagnostic(failure)+" where="+where);
         finish("error");
     }
 

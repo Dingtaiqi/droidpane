@@ -1,6 +1,7 @@
 package link;
 
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.os.IBinder;
 import java.io.*;
 import java.lang.reflect.Method;
@@ -13,13 +14,12 @@ final class Data {
     private static String utf8(byte[] bytes) throws Exception {
         return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
     }
-    private static ClipData clipboard(ClipData value) throws Exception {
+    private static Object clipboard(String name,ClipData value) throws Exception {
         Object binder=Class.forName("android.os.ServiceManager")
             .getMethod("getService",String.class).invoke(null,"clipboard");
         Object service=Class.forName("android.content.IClipboard$Stub")
             .getMethod("asInterface",IBinder.class).invoke(null,binder);
         int user=(Integer)Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
-        String name=value==null?"getPrimaryClip":"setPrimaryClip";
         for(Method m:Class.forName("android.content.IClipboard").getMethods()){
             if(!m.getName().equals(name))continue;
             Class<?>[] types=m.getParameterTypes();Object[] args=new Object[types.length];
@@ -30,15 +30,25 @@ final class Data {
                 else if(types[i]==int.class)args[i]=ints++==0?user:0;
                 else throw new IOException("unsupported clipboard API");
             }
-            return (ClipData)m.invoke(service,args);
+            return m.invoke(service,args);
         }
         throw new IOException("clipboard API not available");
     }
     static void putText(String text) throws Exception {
-        clipboard(ClipData.newPlainText("DroidPane",text));
+        clipboard("setPrimaryClip",ClipData.newPlainText("DroidPane",text));
     }
     static ClipData currentClip() throws Exception {
-        return clipboard(null);
+        return (ClipData)clipboard("getPrimaryClip",null);
+    }
+    static long clipTimestamp() throws Exception {
+        ClipDescription description=(ClipDescription)clipboard("getPrimaryClipDescription",null);
+        return description==null?-1:description.getTimestamp();
+    }
+    static String plainText(ClipData clip) throws IOException {
+        check(clip!=null && clip.getItemCount()>0,"no clipboard text");
+        CharSequence text=clip.getItemAt(0).getText();
+        check(text!=null && text.length()<=CHUNK,"unavailable clipboard text");
+        return text.toString();
     }
     static void run(Wire w,Frame f) throws Exception {
         f.expect(f.type,0,0);
@@ -48,9 +58,7 @@ final class Data {
             putText(utf8(buf.toByteArray()));
             w.empty(ACK,0,0);
         } else if(f.type==GET_CLIP){
-            ClipData c=clipboard(null);
-            check(c!=null && c.getItemCount()>0 && c.getItemAt(0).getText()!=null,"no clipboard text");
-            byte[] bytes=c.getItemAt(0).getText().toString().getBytes(StandardCharsets.UTF_8);
+            byte[] bytes=plainText(currentClip()).getBytes(StandardCharsets.UTF_8);
             w.transmit(new ByteArrayInputStream(bytes),CHUNK);
         } else {
             File path=new File(utf8(f.data));
