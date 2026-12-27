@@ -1,0 +1,48 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+# Windows 隐藏窗口断流复测
+
+这个可选试验在 Windows GPU 上运行真实的 `droidpane-gui.exe`。每个编码启动一个隐藏窗口，在同一进程、同一窗口内连续恢复六次视频。测试使用模拟的本机 ADB 服务、合成视频和固定的虚拟显示号。无需连接设备，也无需运行系统 ADB。结果覆盖 Windows 解码与呈现、连接监视和控制通道重建。Android 系统服务、USB、设备权限、音频和动态码率需单独验证。
+
+## 准备
+
+- Windows x64 需支持 D3D11、Media Foundation 硬件解码和目标编码的 DXGI 表面。安装 Python 3.9 或更高版本即可运行脚本，无需第三方 Python 包。
+- 使用可信的本机 FFmpeg。H.264 需要 `libopenh264` 或 `libx264`，HEVC 需要 `libkvazaar` 或 `libx265`。使用 FFmpeg 的 `testsrc2` 在内存中合成 1280 × 720、30 fps、限幅 BT.709 视频。脚本只读取编码输出，不采集桌面、麦克风或扬声器。
+- 准备一个可写的专用运行目录，放入待测的 `droidpane-gui.exe`。从同一份可信构建记录取得该 EXE 和编入它的 `droidlink-agent.jar` 的 SHA-256。两项均为必填的 64 位十六进制值。Windows 运行端只需要 JAR 的摘要。
+- 保持 `fixture.py` 和 `mock-adb.cmd` 相邻。从只读视图运行时，建议先缓存两个小文件，避免重复读取脚本超过程序自身的清理超时。
+
+以下 PowerShell 示例从仓库根目录执行。将运行目录和构建记录中的两个摘要分别传入所示环境变量。FFmpeg 在 PATH 上时可省略 `--ffmpeg`。
+
+```powershell
+python -B .\conformance\offline-reconnect\fixture.py `
+  --bin $env:DROIDPANE_TEST_BIN `
+  --gui-sha256 $env:DROIDPANE_GUI_SHA256 `
+  --jar-sha256 $env:DROIDPANE_JAR_SHA256 `
+  --ffmpeg (Get-Command ffmpeg.exe).Source
+if ($LASTEXITCODE -ne 0) { throw "Offline reconnect test failed" }
+```
+
+默认依次运行两种编码。可追加 `--codec h264` 或 `--codec hevc` 单独复测。脚本校验 GUI 和模拟命令文件的摘要，确保两个 TCP 监听端点都绑定到 `127.0.0.1` 的临时端口，再向子进程传入固定的模拟序列号、测试端口和模拟命令的绝对路径。模拟命令只返回固定响应，不执行收到的远程命令。每次模拟上传均在内存中计算 JAR 摘要并核对。测试期间不操作其他进程、真实转发或系统设置。
+
+## 断开与验收
+
+每轮至少发送 24 个访问单元并等待一次零拷贝呈现。下列顺序重复两遍。
+
+| CSV 中的模式 | 模拟断开 | 要求 |
+| --- | --- | --- |
+| `forward` | 只关闭视频流 | 再次拉起视频通道，保留独立控制通道 |
+| `launch` | 只关闭启动连接的发送端 | GUI 的监视线程主动结束仍然打开的转发，再恢复视频 |
+| `restart` | 同时断开视频、控制及其启动连接 | 两个通道都自动重建 |
+
+每种编码必须观察到七次独立的 MF 解码器初始化、七次 DXGI 零拷贝首帧、六次 200 ms 重试、三次控制会话和十次 JAR 校验。还会检查有效限幅 BT.709 状态、所有已呈现帧均为直接呈现、没有设备移除或未清理会话、窗口正常关闭、进程退出码为零。色彩检查依据解码器报告的有效参数，像素级色块验证见仓库中的私有显示试验。
+
+每种编码按模拟命令的预热耗时选择 18 至 150 秒的运行时限。该预算不改变 GUI 的重连退避或清理超时。进程超时或任一检查失败时，脚本返回非零值。
+
+## 读取结果
+
+运行目录的 `review` 子目录只写入本测试的日志与 CSV。重复运行将更新同名报告。完整试验生成 `offline-reconnect-h264.log`、`offline-reconnect-hevc.log` 和 `offline-reconnect.csv`。仅测单一编码时，CSV 文件名也带编码后缀。
+
+- `stream_reopened_us` 从断开开始计时，终点为模拟服务收到下一次视频流请求。
+- `first_present_observed_us` 的终点为测试程序读到恢复后的首帧呈现日志，包含重试、模拟命令、解码、呈现和读取日志的时间。
+- `run_direct_frames` 和 `run_max_gap_us` 是该编码整次运行的直接呈现帧数和最长相邻呈现间隔。每行重复这些值以便核对，统计总帧数时每个编码只计一次。
+
+这些时间受本机调度和命令启动耗时影响，不代表真实 USB 断连时长或 Android 端到端延迟。

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! RTT probes and bitrate updates have their own sequence spaces. They are
 //! written from the video reader between complete access units. Android replies
 //! only between STAMP+VIDEO pairs, including when an encoder is reconfigured.

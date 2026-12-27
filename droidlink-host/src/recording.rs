@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded asynchronous muxing. Consume only newly published compressed AUs,
 //! upstream of decoder/mailbox drops. Disk stalls cannot delay the ADB reader.
 //! Stop on queue exhaustion rather than silently creating a broken inter-frame

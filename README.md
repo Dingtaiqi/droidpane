@@ -35,6 +35,11 @@
 
 ## Benchmarks
 
+An opaque NV12 frame that fills the entire backbuffer at native size can
+skip the black clear before the video processor runs. Scaling, borders,
+crop offsets and the CPU upload path still clear the target. See the
+[GPU verification guide](GPU.md) and the [offline reconnect test](conformance/offline-reconnect/README.md).
+
 <p align="center">
   <img src="docs/assets/benchmarks.svg" alt="Windows 11 DXGI zero-copy vs CPU upload benchmark chart" width="900" />
 </p>

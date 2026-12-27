@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Process-wide observations use atomics only. No viewer holds a lock while
 //! another window pumps messages, presents a surface, or waits for ADB.
 #![cfg_attr(not(windows), allow(dead_code))]

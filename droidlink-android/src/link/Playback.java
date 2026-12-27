@@ -1,5 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 package link;
-
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.AttributionSource;

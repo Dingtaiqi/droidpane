@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! ISO BMFF recording. Classic files keep an index until finalization.
 //! Fragmented files checkpoint bounded groups of samples as they arrive.
 //! The live encoder requests zero B frames, so decode and presentation order

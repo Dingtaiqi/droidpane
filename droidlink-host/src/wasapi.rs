@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Device-wide PCM playout. The ADB reader never enters COM or waits for
 //! endpoint space. Source time, gain and drift use the original stereo PCM
 //! clock even on endpoints whose native sample format or clock differs.

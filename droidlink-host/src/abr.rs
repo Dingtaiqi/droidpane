@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! One independent feedback loop per video stream, normally sampled every
 //! 500 ms. A probe reports socket backlog plus mean time in the sink, the
 //! number of replaced mailbox frames, and a fresh round trip measurement.

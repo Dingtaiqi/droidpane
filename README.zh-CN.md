@@ -1,8 +1,8 @@
 [English](README.md) | **简体中文**
 
-# DroidPane 0.2.0
+# DroidPane 0.4.0
 
-面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。同一个 Windows 进程内的多个窗口共享 D3D11 设备，独立执行解码、呈现和交互。视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 从 Windows 开始
 
@@ -16,6 +16,28 @@
 
 多台设备时在程序名后指定 `--serial SERIAL`。需要 HEVC 时改为 `--codec hevc`，Windows 需安装可用的 HEVC 解码器。默认使用 Media Foundation。遇到旧驱动可用 `--no-dxgi-zero-copy` 固定到系统内存 NV12 上传。运行 `droidpane-gui --help` 查看完整选项。
 
+### 多屏、音频与录像
+
+先用 `displays` 查询实际显示编号。下面假设设备上已有显示 0 和 2。多窗共用一个音频回放会话，每窗可以独立开始和结束录像。
+
+```powershell
+.\droidpane-gui.exe --displays 0,2 --audio --volume 65 --codec h264
+.\droidpane-gui.exe --display 2 --record take.mp4 --codec hevc --audio
+.\droidlink.exe --display 2 stream-bench --seconds 12 --record test.mp4 --audio
+.\droidpane-gui.exe --displays 0,2 --audio-mode adaptive --record-dir takes --record-format fmp4 --telemetry session.jsonl --layout panes.layout
+```
+
+* `--display N` 与 `--displays A,B` 二选一。每个 ID 必须唯一，最多 16 个。可见窗口按显示器和各自的可用工作区平铺，每窗独立维护旋转、视口、输入队列、剪贴板请求和标题统计。关闭单窗只终止该窗的会话。控制台 Ctrl+C 同时停止整个进程。窗口内 Ctrl+C 仍表示复制。
+* 音频默认关闭。`--audio` 请求设备允许复制的媒体和游戏等播放流，无需麦克风。`--volume 0..200` 或 `--mute` 也启用音频。主机用 WASAPI 共享模式的音频事件取数，缩放和静音仅作用于本地播放。日志中 `e2e_p50_ms` 等字段是到音频端点排队位置的估算，未测量扬声器出声时间。禁止捕获的内容可能静音。Android 权限或 Windows 播放端不可用时会提示，视频可继续。CLI 的 `stream` 和 `stream-bench` 仅在指定 `--record` 或 `--record-dir` 时接受 `--audio`，不在后台播放。
+* `--audio-mode adaptive` 启用音频，按到包抖动 P95 调整播放目标，用 WASAPI 已排队的音频时间调度画面。内嵌 Agent 启用音频后默认使用此模式。需要尽快看到操作结果时可用 `--audio-mode legacy`，它使用旧采集和缓冲策略，画面不等待音频。外部 JAR 默认使用 legacy。
+* `--record FILE.mp4` 沿用原有语义，只在首窗启动录制。`--record-dir DIR` 为每块显示新建独立的 `display-ID-dl-随机值.mp4`，两个选项互斥。Alt+R 仅切换当前窗口，等待下个 IDR 才开始写入可解码视频。后续片段使用新名称，优先放到指定目录或首个录像文件的目录，否则放到工作目录。录制不会覆盖已有文件。
+* `--record-format mp4` 是默认格式，正常结束时写完整索引。需要应对进程中断可选 `--record-format fmp4`，通常每约 0.5 秒提交一次分片。已提交前缀可连续解码，中断时最后一个未提交分片可能丢失。首片提交前、介质损坏和设备未兑现同步写入时无恢复保证。分片使用 `avc3` 或 `hev1`，播放器还须支持录制中的尺寸变化。
+* 视频取自进入解码器前的压缩访问单元。若启用音频，每个文件写入共用的设备混音，范围不限于当前显示。静音和本地音量不影响原始 PCM。播放器需支持 `ipcm`，48 kHz 单轨约 24 小时 51 分钟达到采样上限。分片录制开启音频后会预留音轨，采集不可用时可能没有音频样本。正常退出会等待 `mp4 finalized=true`。失败时标题显示 `Recording failed`，其他窗口继续。
+* `--layout FILE` 在正常退出时保存手动放置的窗口。重启时按 Android 显示编号恢复并按当前 DPI 缩放，在已移除的显示器上的位置会重新安排。使用专属文件，已有的非布局文件会被拒绝。Alt+T 保留手动位置，Alt+Shift+T 让当前窗口重新参加平铺。剩余区域放不下时会提示。
+* `--telemetry FILE` 将实时窗口事件按 JSON Lines 写入新文件，`--telemetry -` 将 JSON 输出到标准输出，同时把普通诊断转到标准错误。约每 500 ms 一次采样，另记录录制、档位和关闭事件。各行含 `schema=1`、`display`、`elapsed_ms`、`frames`、`fps_milli`、`video_kbps`、`mailbox_drops`、`sync_skipped`、`generation`、`profile`、`rejected_profile`、`recording`、`audio_mode` 和设备共用的 `audio` 统计。录制状态为 `idle`、`waiting_idr`、`recording`、`finalizing` 或 `failed`。同一进程的多窗音频计数不能相加。
+* 默认对内嵌 Agent 启用自适应码率。`--bitrate` 设置上限。窗口积压、邮箱覆盖和往返时间持续升高时逐步降码率，负载恢复后逐步回升。`--no-abr` 固定码率便于对照。外部 `--jar` 需与宿主配套，可用 `--abr` 显式开启反馈。
+* 息屏只对默认显示 0 请求系统面板覆盖，不执行锁屏、休眠或唤醒。再次按 Alt+O 释放请求，断连时 Agent 尝试恢复。系统拒绝时保留当前状态并显示提示。
+
 | 操作 | 结果 |
 | --- | --- |
 | 鼠标左键、拖动、Ctrl 加左键拖动 | 单指点击或拖动。带 Ctrl 时以按下点为中心对称缩放，越界时收缩双指间距 |
@@ -27,6 +49,11 @@
 | 拖放 1 至 32 个普通文件 | 工作线程逐个上传至 `/sdcard/Download/`。标题显示文件名、进度与速率。重名拒绝覆盖 |
 | Alt+F 或 F11 | 在当前显示器切换无边框全屏。Esc 退出全屏，实时窗口内的 Esc 交给 Android。关闭窗口可用 Alt+F4 |
 | Alt+S | 按最后成功呈现的源图尺寸写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
+| Alt+M、Alt+加号、Alt+减号 | 本地静音或恢复，每次调节 5 个百分点。系统主音量和录音增益保持不变 |
+| Alt+O | 申请息屏或恢复默认显示。仅在当前设备允许时生效 |
+| Alt+R | 启停本窗录制，等待首个 IDR、收尾和故障均在标题中显示 |
+| Alt+1、Alt+2、Alt+3 | 切换本屏的节省、均衡和原始档。按启动上限分别取 1/2、3/4、原始尺寸，最多 30、45、原始帧率，码率上限分别取 1/3、2/3、原值。仅内嵌 Agent 实时模式可用 |
+| Alt+T、Alt+N、Alt+Shift+T | 重排自动窗口、将自动分配轮换至下一显示器、释放当前窗口手动位置并重排 |
 | Alt+I | 切换标题栏的帧率、码率、解码与呈现模式、延迟和丢帧统计 |
 
 剪贴板同步不后台轮询。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
@@ -86,7 +113,7 @@ droidlink clip-get
 ```
 
 * 显示编号应取自 displays。坐标是目标屏当前逻辑像素，不会随编码分辨率自动映射。命令行坐标与 GUI 不同，GUI 会按当前可见内容映射。多指每四个数字为一条轨迹的起止坐标，最多十指，共同持续 2 至 60000 ms。端点之间约每 8 ms 一次 MOVE。非常短的物理位移仍受 Android 应用触控阈值约束。
-* 每个视频会话选择已有的源屏。独立启动多个进程可并行采集，无需共享文件或输入通道。断线可重建会话和映射并重新计时，允许重试 0 至 10 次，默认 4 次。退避依次为 200、400、800、1600、3200 ms，之后上限 5 秒。同一序列号上 `pull --resume` 可在传输断开后重试 3 次。输入、上传和剪贴板操作均不自动重放。遇到错误应核对设备端实际状态再决定是否重试。
+* 每个视频会话选择已有的源屏。使用 `--displays` 可以在同一 GUI 进程内打开多个源屏。CLI 也可独立启动多个进程。断线可重建会话和映射并重新计时，允许重试 0 至 10 次，默认 4 次。退避依次为 200、400、800、1600、3200 ms，之后上限 5 秒。同一序列号上 `pull --resume` 可在传输断开后重试 3 次。输入、上传和剪贴板操作均不自动重放。遇到错误应核对设备端实际状态再决定是否重试。
 * 接收端完成 SHA-256 校验才发布文件，拒绝覆盖已有文件。宿主使用同目录硬链接发布，目标文件系统需支持硬链接。Android 依赖 shell 文件权限。剪贴板仅传输 UTF-8 文本，上限 256 KiB，受 Android 系统策略约束。不要在命令行中放敏感内容。
 * 仅显式 `droidlink doctor --debug-root` 触发单独的特权探针，在基础检查前即固定设备序列号，断开时不会自动切换设备。基础检查与额外探针分段显示。探针通过设备已有的 su 命令确认实际 UID 为 0，并要求 display 和 input 两组过滤结果均非空，任一失败或超时均报错。普通会话和 IPC 均无此功能。
 * DEX 的最低 API 为 29。镜像、输入和剪贴板依赖 Android 非公开接口与 shell 权限，目标是支持相应 API 的较新版本。低版本或 OEM 限制下会返回错误。镜像需要支持给定几何尺寸与帧率的硬件编码器。受保护内容可能空白。Linux 使用命令行或外部消费者，Windows 另有原生渲染窗口。
@@ -149,7 +176,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 带进度回调的文件请求改用双向 IPC，在请求前加 ASCII @ 和大端 u32 长度。每块由服务端发送 PROGRESS 行，客户端 30 秒内回复 + 继续或 - 取消。传输期间不会强制使用 Python 默认 120 秒的单次调用超时。
 
-网络帧头见架构文档。下表中所有多字节数值均为大端。每条新数据流从 seq 0 开始，视频和文件结束帧的序号为下一序号。
+网络帧头见架构文档。下表中的控制字段均为大端，PCM 采样值为小端。每条新数据流从 seq 0 开始，视频和文件结束帧的序号为下一序号。
 
 | Opcode | 载荷 |
 | --- | --- |
@@ -175,10 +202,22 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 28 PASTE | UTF-8 文本，先写入设备剪贴板并回读确认，再执行粘贴 |
 | 29 VIDEO_CONFIG | 六个 u32，编码、逻辑宽高、旋转四分之一圈数、编码宽高。沿用下一帧序号，不消耗 VIDEO 序列 |
 | 30 CANCEL_TOUCH | 空载荷，在旧窗口失去捕获或源屏变化时取消尚未结束的触控 |
+| 31 AUDIO | 空载荷，在独立已认证连接上请求系统回放混音 |
+| 32 AUDIO_CONFIG | 四个 u32，48000 Hz、2 声道、16 位、每包 480 个立体声采样帧 |
+| 33 PCM | 1920 字节，交错小端有符号 16 位左右声道。pts_us 代表首个采样帧 |
+| 34 BITRATE | u32，目标 bps。每个视频连接的命令序号从 1 递增 |
+| 35 BITRATE_STATUS | 同序号、同显示，u32 为被接受的 bps，0 表示拒绝 |
+| 36 SCREEN_POWER | 在 LIVE_TOUCH 会话中发一个字节，0 申请关闭面板，1 释放覆盖 |
+| 37 PROFILE | 视频连接内四个大端 u32，宽、高、帧率和码率上限。序号独立，从 1 递增并跳过 0 |
+| 38 PROFILE_STATUS | 成功时回显原 16 字节，拒绝时 16 字节全零。同屏同序号，成功后新 VIDEO_CONFIG 先于媒体 |
+| 39 ADAPTIVE_AUDIO | 空载荷，在独立音频连接请求自适应批处理，继续使用 32 和 33 返回格式与样本 |
+| 40 LAB_AUDIO | 仅绑定私屏的音频连接。大端 u32，0 为 legacy，1 为 adaptive。只允许 shell 混音，返回静音 PCM 与实际时间戳 |
 
 输入请求序号从 1 递增，跳过 0。ACK、拒绝和文本回复均须匹配请求的显示编号与序号。握手和一组手势结束的 ACK 仍用 0。生产宿主与 Agent 必须配套更新。
 
 ## 原生窗口与性能复现
+
+全幅 NV12 直连帧会省去重复清屏，缩放和黑边场景继续清屏。不同显示器、窗口尺寸和 GPU 驱动的结果可能不同。请结合 `direct`、`upload`、`bgra` 和 `color_ok` 查看实际路径。[GPU 检查](GPU.md)列出双窗与逐像素复验方法，[断流回归](conformance/offline-reconnect/README.md)说明如何在不接触设备的情况下检查两个编码的重新连接。
 
 可直接使用 `droidpane-gui.exe`，或经 `droidlink.exe gui [options]` 启动。同一台机器使用相同帧数、尺寸和 VSync 设置比较。示例中的基准依赖 PATH 的 FFmpeg 在内存生成压缩流，播放手机画面走原生 MF 时无需 FFmpeg。
 
@@ -192,7 +231,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 `--bench` 默认计时 300 帧，另有 8 帧预热，`--bench-frames N` 可调整。`--hidden` 不激活窗口。隐藏的实时会话还须加 `--live-seconds N`（1 至 600 秒）。SHM 模式只读，名称来自另一个进程的 `mapping=` 输出。编码字节在读锁内复制，DXGI 零拷贝指解码后的 NV12 纹理到视频处理器之间的路径。
 
-### Windows 11 参考数据
+### Windows 11 单窗基线数据（0.2.0）
 
 2026-12-27 在同一 Windows 11 x64 主机按 8 种组合各测 3 轮、每轮 300 帧。表中列出各轮 FPS 的中位数，均用隐藏窗口、匹配源尺寸的渲染区域和关闭的 VSync。24 轮全部通过色卡校验，最大通道误差 2。此处为本机吞吐，不能推算手机采集或屏幕刷新速率。计时及真实路径判据见 [GPU.md](GPU.md)。
 
@@ -213,10 +252,21 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 该检查要求每代实际呈现后核对颜色及内存 PNG，至少四代。只有在 `LAB_LOCAL_INPUT=true keys=1 scroll=1` 时才附加 `--lab-controls`。它向本进程隐藏 HWND 发送方向键和滚轮消息，核对实验 View 的 ACK。`--lab-drop PATH` 会经真实 WM_DROPFILES 和 FilesV2 将指定文件上传到设备 Download 目录，请只选择明确允许上传的测试文件。普通窗口不会自动发测试事件。
 
+固定分辨率和双窗口测试见[双屏并发](droidlink-android/DISPLAY-LAB.md#双屏并发)。校验录像时，可用下面的命令检查容器、轨道、颜色和完整解码。音频轨是否存在取决于 `--audio` 与设备协商结果。
+
+```powershell
+ffprobe -v error -show_entries format=duration:stream=codec_name,width,height,color_range,color_space,color_transfer,color_primaries,sample_rate,channels,duration -of json test.mp4
+ffmpeg -v error -xerror -i test.mp4 -map 0 -fps_mode:v passthrough -enc_time_base:v 1:1000000 -f null -
+```
+
+### 离线中断恢复验证
+
+带 FFmpeg 的 Windows 主机可执行 `droidpane-gui.exe --record-probe sample.mp4 h264 fmp4`。也可改用 `hevc`。该入口只生成 640×360 合成画面和静音 PCM，约 4 秒完成，使用与实时录制相同的异步封装线程。每次指定新的文件名。在一次独立测试中，等到标准错误出现 `fmp4 committed=3` 后仅终止这个离线写入进程。用上面的 ffprobe 和 ffmpeg 命令分别检查正常文件和中断文件。不要通过强停真实设备会话来模拟录像损坏。
+
 ## 验收范围
 
-* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、30 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
+* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、40 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
 * `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
 * Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
 * GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。
-* 本轮在用户授权的主屏上验证两种编码的短时镜像。私有显示独立检查真实方向与尺寸变化、硬件编码、端到端色卡和临时文件。方向键及滚轮发送到设备上未附着的实验 View，不改变前台应用。普通应用焦点和系统剪贴板权限仍依赖设备策略。
+* 本版本使用私有显示检查真实方向与尺寸变化、双路硬件编码和端到端色卡，无须操作物理主屏。方向键及滚轮发送到设备上未附着的实验 View，不改变前台应用。普通应用焦点和系统剪贴板权限仍依赖设备策略。
