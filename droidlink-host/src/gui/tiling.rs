@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-process window arrangement. Only the owning thread changes its HWND.
 //! Manual positions are obstacles for automatic tiles. Geometry is physical
 //! pixels; reserved gutters and minimum tile sizes scale with each monitor.

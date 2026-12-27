@@ -140,6 +140,7 @@ pub struct GpuSurface {
     pub subresource: u32,
     pub left: u32,
     pub top: u32,
+    pub full_extent: bool,
     _lease: Arc<()>,
 }
 
@@ -509,6 +510,7 @@ impl MfDecoder {
             subresource,
             left: view.left,
             top: view.top,
+            full_extent: view.full_extent(self.requested),
             _lease: lease,
         })
     }

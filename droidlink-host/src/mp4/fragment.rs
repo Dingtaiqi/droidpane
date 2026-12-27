@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Checkpoint a media prefix without rewriting the movie header. The
 //! uncommitted suffix is a free box extending to EOF. Publish its moof
 //! header only after the complete mdat and metadata have reached storage.

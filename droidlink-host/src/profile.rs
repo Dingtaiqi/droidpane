@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-display live profiles. The UI only updates the desired level. The
 //! video owner serializes writes with ABR and validates acknowledgements.
 use crate::video::{Config, Geometry};

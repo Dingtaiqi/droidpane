@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Arrival jitter, queue control and projection of the actual endpoint clock.
 //! All arrays are fixed-size, including the percentile estimator in the
 //! render callback. Timestamp packets at transport ingress, before batching.

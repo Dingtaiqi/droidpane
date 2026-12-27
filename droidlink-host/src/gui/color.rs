@@ -91,6 +91,16 @@ pub struct Aperture {
     pub width: u32,
     pub height: u32,
 }
+
+#[cfg(any(windows, test))]
+impl Aperture {
+    /// The stream descriptor gives the picture extent for this generation.
+    /// The allocation may contain alignment rows outside that picture.
+    pub fn full_extent(self, requested: (u32, u32)) -> bool {
+        (self.width, self.height) == requested
+    }
+}
+
 pub fn crop_nv12(src: &[u8], pitch: usize, coded_height: usize, v: Aperture) -> Result<Vec<u8>> {
     let (w, h) = (v.width as usize, v.height as usize);
     let (left, top) = (v.left as usize, v.top as usize);
@@ -211,6 +221,23 @@ mod tests {
             [255, 0, 0]
         );
         assert!(rgb([81, 90, 240], ColorSpace::default())[1] > 20);
+    }
+
+    #[test]
+    fn visible_extent_follows_the_stream_instead_of_the_padded_texture() {
+        let hd = Aperture {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(hd.full_extent((1920, 1080)));
+        // A 1088-row allocation can back a 1080-row stream. A 1088-row
+        // stream with a 1080-row aperture is an actual bottom crop.
+        assert!(!hd.full_extent((1920, 1088)));
+        assert!(!hd.full_extent((1922, 1080)));
+        assert!(!hd.full_extent((1080, 1920)));
+        assert!(!hd.full_extent((960, 540)));
     }
 
     #[test]

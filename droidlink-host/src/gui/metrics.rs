@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! JSON Lines emitted on a single writer thread. Every string in the
 //! schema is chosen from a fixed vocabulary, never from device or file data.
 use crate::recording::State;

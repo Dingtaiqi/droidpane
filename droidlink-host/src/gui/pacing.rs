@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A small queue *after* decode. This keeps the reader and the latest-frame
 //! mailbox moving while video waits for actual audio playout. A reset drops
 //! all old-generation GPU surfaces before allowing another picture through.

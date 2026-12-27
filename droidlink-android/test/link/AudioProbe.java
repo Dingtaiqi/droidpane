@@ -1,5 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 package link;
-
 import java.io.*;
 import java.nio.*;
 import java.util.Arrays;
