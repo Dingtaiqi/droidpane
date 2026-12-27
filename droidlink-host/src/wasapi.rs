@@ -474,6 +474,41 @@ mod tests {
         assert!(m.ppm > 0 && m.ppm <= MAX_PPM);
     }
     #[test]
+    fn bounded_queue_tracks_fast_and_slow_source_clocks() {
+        // Simulated event time only. Twenty seconds of audio in each direction,
+        // and one in five packets delayed by 1 ms. No sleeping or real device.
+        for ppm in [-900i64, 900] {
+            let start = Instant::now();
+            let mut mixer = Mixer::new();
+            let mut written = 0;
+            let mut out = [0u8; 240 * 4];
+            let period_us = 10_000 - ppm / 100;
+            for tick in 0..4000 {
+                let us = 20_000 + tick * 5000;
+                let now = start + Duration::from_micros(us);
+                while (written + 1) * period_us as u64 + u64::from(written % 5 == 3) * 1000 <= us {
+                    let origin = start + Duration::from_micros(written * period_us as u64);
+                    let mut packet = block(written, Some(origin));
+                    packet.pts_us = 2_000_000 + written * period_us as u64;
+                    mixer.push(packet);
+                    written += 1;
+                }
+                let mut t = timing(now);
+                // Paused video in the middle must not freeze the device clock.
+                if !(1500..2500).contains(&tick) {
+                    t.video = Some((2_000_000 + us - 20_000, now));
+                }
+                mixer.render(&mut out, STEREO, t, 0.0);
+            }
+            assert_eq!(mixer.stats.underruns, 0);
+            assert_eq!(mixer.stats.dropped, 0);
+            assert!(mixer.stats.av_samples > 2500);
+            assert!(mixer.stats.percentile(95) < 35);
+            assert!(mixer.stats.max_ppm <= MAX_PPM as u32);
+            assert!((20.0..1500.0).contains(&mixer.available()));
+        }
+    }
+    #[test]
     fn fractional_interpolation_across_packet_boundary() {
         let mut m = Mixer::new();
         m.push(block(0, None));
