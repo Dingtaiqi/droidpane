@@ -1,4 +1,7 @@
+mod abr;
+mod adaptation;
 mod adb;
+mod audio_link;
 mod bridge;
 mod control;
 mod data;
@@ -7,10 +10,16 @@ mod interrupt;
 mod ipc;
 #[cfg(windows)]
 mod mapping;
+mod mp4;
 mod offline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod profile;
+mod recording;
 mod session;
 mod telemetry;
 mod video;
+#[cfg(any(windows, test))]
+mod wasapi;
 use anyhow::{Context, Result, bail, ensure};
 use droidlink_proto::{
     file::{Phase, Progress},
@@ -26,7 +35,7 @@ Offline
 Read-only ADB (never deploys)
   displays | doctor [--stress] | adb-bench [MiB]
 Agent (temporary shell JAR, no root)
-  display-lab SECONDS [--codec-bars]    4..52 s temporary private test display
+  display-lab SECONDS [--codec-bars [WxH]]    4..52 s private display (fixed 720p/1080p or rolling)
   touch X Y
   swipe X Y END_X END_Y MS
   pinch CENTER_X CENTER_Y R0 R1 MS
@@ -37,7 +46,9 @@ Agent (temporary shell JAR, no root)
   stream [options]                   continuous until Ctrl+C
   stream-bench [--seconds N] [options]   1..600 seconds, default 5
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
-              [--codec h264|hevc] [--retries N]
+              [--codec h264|hevc] [--retries N] [--no-abr]
+              [--record FILE.mp4 | --record-dir DIR] [--record-format mp4|fmp4] [--audio]
+              [--audio-mode legacy|adaptive]
   ipc                               local Python client endpoint
   gui [options]                     native Windows D3D11 viewer/controller
 Privileged opt-in
@@ -115,12 +126,131 @@ impl Options {
         Ok((c, retries))
     }
     fn stream(&self, params: &[&str], continuous: bool) -> Result<String> {
-        let (c, retries) = self.stream_options(params, continuous)?;
+        let mut record = None;
+        let mut dir = None;
+        let mut format = None;
+        let mut audio = false;
+        let mut audio_mode = None;
+        let mut adaptive = self.jar.is_none();
+        let mut pairs = Vec::new();
+        let mut options = params;
+        while !options.is_empty() {
+            match options {
+                ["--audio-mode", value, rest @ ..] => {
+                    ensure!(audio_mode.is_none(), "choose one audio mode");
+                    audio_mode = Some(value.parse::<droidlink_proto::audio::Mode>()?);
+                    audio = true;
+                    options = rest;
+                }
+                ["--audio", rest @ ..] => {
+                    audio = true;
+                    options = rest;
+                }
+                ["--no-abr", rest @ ..] => {
+                    adaptive = false;
+                    options = rest;
+                }
+                ["--abr", rest @ ..] => {
+                    adaptive = true;
+                    options = rest;
+                }
+                ["--record-format", value, rest @ ..] => {
+                    ensure!(format.is_none(), "choose one recording format");
+                    format = Some(value.parse::<mp4::Format>()?);
+                    options = rest;
+                }
+                ["--record-dir", value, rest @ ..] => {
+                    ensure!(
+                        record.is_none() && dir.is_none() && !value.is_empty(),
+                        "choose one recording path"
+                    );
+                    dir = Some(std::path::Path::new(value));
+                    options = rest;
+                }
+                ["--record", file, rest @ ..] => {
+                    ensure!(
+                        record.is_none() && dir.is_none() && !file.is_empty(),
+                        "choose one recording path"
+                    );
+                    record = Some(std::path::Path::new(file));
+                    options = rest;
+                }
+                [k, v, rest @ ..] => {
+                    pairs.extend([*k, *v]);
+                    options = rest;
+                }
+                _ => bail!("missing stream option value"),
+            }
+        }
+        ensure!(
+            !audio || record.is_some() || dir.is_some(),
+            "stream --audio requires --record, use gui --audio for playback"
+        );
+        ensure!(
+            format.is_none() || record.is_some() || dir.is_some(),
+            "--record-format requires --record or --record-dir"
+        );
+        let (c, retries) = self.stream_options(&pairs, continuous)?;
         let pinned = self.adb.pinned()?;
+        let generated = dir
+            .map(|p| recording::new_path(p, self.display))
+            .transpose()?;
+        let recording = record
+            .or(generated.as_deref())
+            .map(|p| {
+                recording::Recording::open(p, c.codec, c.fps, format.unwrap_or_default(), audio)
+            })
+            .transpose()?;
+        let audio_worker = if audio {
+            let feed = recording.as_ref().context("no recording")?.feed.clone();
+            match audio_link::Receiver::spawn(
+                session::DisplayLink::generic(pinned.clone(), self.jar.clone()),
+                audio_mode.unwrap_or(if self.jar.is_some() {
+                    droidlink_proto::audio::Mode::Legacy
+                } else {
+                    droidlink_proto::audio::Mode::Adaptive
+                }),
+                audio_link::Status::default(),
+                move |pts, _, data| feed.audio(pts, data),
+                || {},
+            ) {
+                Ok(worker) => Some(worker),
+                Err(e) => {
+                    eprintln!("audio unavailable: {e:#}; continuing with video");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let extras = video::StreamExtras {
+            record: recording.as_ref().map(|r| &r.feed),
+            adaptive,
+            overwrites: None,
+            profile: None,
+        };
+        let result = self.run_stream(&pinned, c, retries, extras);
+        drop(audio_worker);
+        if let Some(output) = recording {
+            output.finish()?;
+        }
+        if continuous && control::cancelled() {
+            Ok("stream stopped".to_owned())
+        } else {
+            result
+        }
+    }
+    fn run_stream(
+        &self,
+        pinned: &adb::Adb,
+        c: video::Config,
+        retries: u8,
+        extras: video::StreamExtras<'_>,
+    ) -> Result<String> {
         for attempt in 0..=retries {
             control::active()?;
-            let result = Session::open(&pinned, self.jar.as_deref())
-                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt));
+            let result = Session::open(pinned, self.jar.as_deref())
+                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt, extras));
             match result {
                 Err(e) if attempt < retries && !control::cancelled() => {
                     let delay = control::backoff(attempt);
@@ -233,8 +363,13 @@ impl Options {
             #[cfg(windows)]
             ["frame-info", name] => mapping::inspect(name),
             ["ipc"] => ipc::run(self),
-            ["display-lab", n] => session::display_lab(&self.adb, n.parse()?, false),
-            ["display-lab", n, "--codec-bars"] => session::display_lab(&self.adb, n.parse()?, true),
+            ["display-lab", n] => session::display_lab(&self.adb, n.parse()?, false, None),
+            ["display-lab", n, "--codec-bars"] => {
+                session::display_lab(&self.adb, n.parse()?, true, None)
+            }
+            ["display-lab", n, "--codec-bars", size] => {
+                session::display_lab(&self.adb, n.parse()?, true, Some(size))
+            }
             ["gui", params @ ..] => {
                 let owned: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
                 gui::run_gui(&owned)?;
@@ -284,10 +419,7 @@ impl Options {
             ["clip-set", text] => data::set_clip(&mut self.session()?.io, text),
             ["clip-get"] => data::get_clip(&mut self.session()?.io),
             ["stream-bench", params @ ..] => self.stream(params, false),
-            ["stream", params @ ..] => match self.stream(params, true) {
-                Err(_) if control::cancelled() => Ok("stream stopped".to_owned()),
-                result => result,
-            },
+            ["stream", params @ ..] => self.stream(params, true),
             _ => bail!("{USAGE}"),
         }
     }

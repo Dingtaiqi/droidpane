@@ -25,11 +25,13 @@ final class Input implements Controls.Target {
     private final Object manager;
     private long down;
     private MotionEvent last;
+    private Screens.Panel panel;
 
-    Input(int display) throws Exception {
+    Input(int display,String expectedLab) throws Exception {
         boundDisplay=display;
         reader=new Screens.Reader();
         initial=reader.source(display);
+        Screens.pinLab(initial,expectedLab);
         check(initial!=null,"input display unavailable");
         binding=new Binding();
         if(initial.codecBars()){
@@ -170,6 +172,16 @@ final class Input implements Controls.Target {
         MotionEvent e=scrollEvent(x,y,v,h);
         try {event(e,display);} finally {e.recycle();}
     }
+    @Override public void screenPower(int display,boolean on) throws Exception {
+        check(display==0 && boundDisplay==0 && !initial.lab(),"default display required");
+        if(!on)verify(display);
+        if(panel==null){
+            panel=reader.panel();
+            Runtime.getRuntime().addShutdownHook(new Thread(panel::close));
+        }
+        panel.set(on);
+    }
+
     @Override public void cancel() throws Exception {
         if(last!=null) {
             try {
@@ -209,7 +221,8 @@ final class Input implements Controls.Target {
                 }
             }
         } finally {
-            cancel();
+            try {cancel();}
+            finally {if(panel!=null)panel.close();}
         }
     }
 }

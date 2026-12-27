@@ -1,4 +1,9 @@
-use crate::telemetry::{Clock, Telemetry};
+use crate::{
+    adaptation::Adaptation,
+    profile::{self, Profile, Updates},
+    recording::Feed,
+    telemetry::{Clock, Telemetry},
+};
 use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind, gop::Gop};
 #[cfg(windows)]
@@ -157,9 +162,14 @@ pub fn stream(
     reconnects: u8,
     mut sink: impl FnMut(Header, Geometry, Option<&Gop>) -> Result<bool>,
 ) -> Result<Stats> {
-    stream_timed(io, cfg, rtt, reconnects, |h, mode, gop, _, _| {
-        sink(h, mode, gop)
-    })
+    stream_timed(
+        io,
+        cfg,
+        rtt,
+        reconnects,
+        StreamExtras::default(),
+        |h, mode, gop, _, _| sink(h, mode, gop),
+    )
 }
 
 fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
@@ -184,12 +194,115 @@ fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
     Ok(())
 }
 
+/// The codec timestamp in the wire header is passed through to the decoder.
+/// Keep the clock used by PCM / MP4 separate from real latency observations.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTime {
+    pub origin: Option<Instant>,
+    pub media_us: u64,
+}
+
+#[derive(Default)]
+struct Timeline {
+    // Previous (codec timestamp, Android monotonic timestamp) in this epoch.
+    relative: Option<(u64, u64)>,
+}
+impl Timeline {
+    fn rebase(&mut self, pts: u64, reference: u64) -> u64 {
+        // Preserve the inter-frame intervals across encoder and USB jitter.
+        // A reset, wrap, duplicate or an implausible offset starts a new
+        // anchor, bounded to a quarter-second around the device reference.
+        let projected = self.relative.and_then(|(prior, mapped)| {
+            let delta = pts.checked_sub(prior).filter(|d| *d > 0)?;
+            mapped.checked_add(delta)
+        });
+        let time = projected
+            .filter(|t| t.abs_diff(reference) <= 250_000)
+            .unwrap_or(reference);
+        self.relative = Some((pts, time));
+        time
+    }
+
+    fn frame(
+        &mut self,
+        clock: &Clock,
+        pts: u64,
+        encoded: u64,
+        sent: u64,
+        received: u64,
+    ) -> FrameTime {
+        let mut timing = FrameTime {
+            origin: clock.source_time(pts, encoded, sent, received),
+            media_us: pts,
+        };
+        if timing.origin.is_some() {
+            self.relative = None;
+        } else {
+            timing.media_us = self.rebase(pts, clock.media_reference(encoded, sent, received));
+        }
+        timing
+    }
+}
+
+/// MFT output can be delayed or reordered. Match by unchanged codec PTS;
+/// the raw FFmpeg pipe has synthetic PTS, so use input order for that path.
+/// The agent requests no B frames. Never retain a stale generation on reset.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct FrameTimes(std::collections::VecDeque<(u64, FrameTime)>);
+#[cfg(any(windows, test))]
+impl FrameTimes {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn push(&mut self, pts: u64, timing: FrameTime) {
+        if timing.media_us == 0 && timing.origin.is_none() {
+            return;
+        }
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((pts, timing));
+    }
+    pub fn take(&mut self, pts: u64, synthetic: bool) -> FrameTime {
+        if synthetic {
+            // FIFO is adequate to steer audio. A synthetic timestamp must
+            // never be reported as a measured source-to-Present latency.
+            return FrameTime {
+                origin: None,
+                media_us: self.0.pop_front().map_or(0, |(_, t)| t.media_us),
+            };
+        }
+        self.0
+            .iter()
+            .position(|(time, _)| *time == pts)
+            .and_then(|i| self.0.remove(i))
+            .map_or_else(FrameTime::default, |(_, timing)| timing)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct StreamExtras<'a> {
+    pub record: Option<&'a Feed>,
+    pub profile: Option<&'a Profile>,
+    pub adaptive: bool,
+    pub overwrites: Option<&'a dyn Fn() -> u64>,
+}
+impl StreamExtras<'_> {
+    fn drops(&self, stats: &Stats) -> u64 {
+        self.overwrites
+            .map_or(0, |read| read())
+            .saturating_add(u64::from(stats.dropped))
+    }
+}
+
 pub fn stream_timed(
     io: &mut TcpStream,
     cfg: Config,
     rtt: u128,
     reconnects: u8,
-    mut sink: impl FnMut(Header, Geometry, Option<&Gop>, Option<Instant>, u64) -> Result<bool>,
+    extras: StreamExtras<'_>,
+    mut sink: impl FnMut(Header, Geometry, Option<&Gop>, FrameTime, u64) -> Result<bool>,
 ) -> Result<Stats> {
     io.set_read_timeout(Some(Duration::from_secs(6)))?;
     let clock = Clock::sync(io)?;
@@ -209,14 +322,28 @@ pub fn stream_timed(
     let mut data = vec![];
     let start = Instant::now();
     let mut reported = start;
+    let mut previous = None;
+    let mut timeline = Timeline::default();
+    let mut updates = Updates::new(extras.profile, cfg);
+    let mut waiting_config = false;
+    let mut adaptation = Adaptation::new(
+        extras.adaptive,
+        cfg.display,
+        cfg.bps,
+        cfg.fps,
+        extras.drops(&stats),
+    );
     Header::new(Kind::Stream, cfg.display, 0).send(io, &cfg.encode()?)?;
     loop {
         crate::control::active()?;
+        if adaptation.idle() && !waiting_config && screens.active.contains_key(&cfg.display) {
+            updates.send(io)?;
+        }
         let marker = Header::receive(io, &mut data)?;
         // A slow consumer may hold the shared mutex when a display is
         // removed. Retry even on PONGs with no new video until it clears.
         if let Some((event, mode)) = invalidation
-            && sink(event, mode, None, None, stats.bytes)?
+            && sink(event, mode, None, FrameTime::default(), stats.bytes)?
         {
             invalidation = None;
         }
@@ -233,13 +360,15 @@ pub fn stream_timed(
                 screens.update(marker, &data)?;
                 if marker.display == cfg.display {
                     gop.reset();
+                    timeline = Timeline::default();
+                    previous = None;
                     let mode = screens
                         .active
                         .get(&cfg.display)
                         .copied()
                         .unwrap_or_default();
-                    invalidation =
-                        (!sink(marker, mode, None, None, stats.bytes)?).then_some((marker, mode));
+                    invalidation = (!sink(marker, mode, None, FrameTime::default(), stats.bytes)?)
+                        .then_some((marker, mode));
                 }
                 continue;
             }
@@ -252,9 +381,12 @@ pub fn stream_timed(
                     .get(&cfg.display)
                     .ok_or_else(|| anyhow::anyhow!("inactive display configuration"))?;
                 verify_config(&data, cfg.codec, mode)?;
+                waiting_config = false;
                 gop.reset();
-                invalidation =
-                    (!sink(marker, mode, None, None, stats.bytes)?).then_some((marker, mode));
+                timeline = Timeline::default();
+                previous = None;
+                invalidation = (!sink(marker, mode, None, FrameTime::default(), stats.bytes)?)
+                    .then_some((marker, mode));
                 eprintln!(
                     "video_config display={} seq={} native={}x{} encoded={}x{} rotation={} codec={}",
                     cfg.display,
@@ -266,6 +398,26 @@ pub fn stream_timed(
                     90 * mode.rotation,
                     cfg.codec
                 );
+                continue;
+            }
+            Kind::ProfileStatus => {
+                if let Some(c) = updates.status(marker, &data)? {
+                    let mode = screens
+                        .active
+                        .get_mut(&cfg.display)
+                        .ok_or_else(|| anyhow::anyhow!("inactive display profile"))?;
+                    profile::resize(mode, c);
+                    adaptation.reconfigure(c.bps, c.fps, extras.drops(&stats));
+                    waiting_config = true;
+                }
+                continue;
+            }
+            Kind::BitrateStatus => {
+                adaptation.status(marker, &data)?;
+                continue;
+            }
+            Kind::Pong if marker.pts_us != 0 => {
+                adaptation.pong(io, marker, extras.drops(&stats))?;
                 continue;
             }
             Kind::Pong => {
@@ -283,6 +435,10 @@ pub fn stream_timed(
             .active
             .get(&cfg.display)
             .ok_or_else(|| anyhow::anyhow!("video from inactive display"))?;
+        ensure!(
+            !waiting_config,
+            "missing video descriptor after profile change"
+        );
         let encoded = u64::from_be_bytes(data.as_slice().try_into()?);
         let h = Header::receive(io, &mut data)?;
         let received = stats.metrics.clock.now();
@@ -290,12 +446,20 @@ pub fn stream_timed(
         let ready = gop.push(h, &data)?;
         let mut published = false;
         if ready {
-            let origin =
-                stats
-                    .metrics
-                    .clock
-                    .source_time(h.pts_us, encoded, marker.pts_us, received);
-            published = sink(h, mode, Some(&gop), origin, stats.bytes + data.len() as u64)?;
+            let timing = timeline.frame(
+                &stats.metrics.clock,
+                h.pts_us,
+                encoded,
+                marker.pts_us,
+                received,
+            );
+            if let Some(feed) = extras.record {
+                feed.video(mode, timing.media_us, &gop, &mut previous);
+            }
+            published = sink(h, mode, Some(&gop), timing, stats.bytes + data.len() as u64)?;
+            if !updates.pending() {
+                adaptation.frame(io, stats.metrics.clock.now().saturating_sub(received))?;
+            }
             if published {
                 invalidation = None;
                 stats.published += 1;
@@ -304,7 +468,8 @@ pub fn stream_timed(
             }
         } else {
             if gop.configuration_changed() {
-                invalidation = (!sink(h, mode, None, None, stats.bytes)?).then_some((h, mode));
+                invalidation =
+                    (!sink(h, mode, None, FrameTime::default(), stats.bytes)?).then_some((h, mode));
             }
             if gop.has_picture() {
                 stats.waiting += 1;
@@ -325,7 +490,13 @@ pub fn stream_timed(
     ensure!(stats.published > 0, "no complete decodable GOP published");
     Ok(stats)
 }
-pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Result<String> {
+pub fn real(
+    io: &mut TcpStream,
+    cfg: Config,
+    rtt: u128,
+    reconnects: u8,
+    extras: StreamExtras<'_>,
+) -> Result<String> {
     #[cfg(windows)]
     let mut publisher = crate::mapping::Publisher::new(cfg.display, cfg.codec)?;
     #[cfg(windows)]
@@ -333,7 +504,7 @@ pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Resul
         println!("mapping={}", publisher.name);
         io::stdout().flush()?;
     }
-    let stats = stream(io, cfg, rtt, reconnects, |_h, _mode, _gop| {
+    let stats = stream_timed(io, cfg, rtt, reconnects, extras, |_h, _mode, _gop, _, _| {
         #[cfg(windows)]
         return publisher.publish(_h, _mode, _gop);
         #[cfg(not(windows))]
@@ -344,6 +515,70 @@ pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relative_pts_preserves_variable_intervals_and_bounds_discontinuities() {
+        let mut clock = Timeline::default();
+        let reference = 7_200_000_000;
+        assert_eq!(clock.rebase(83_333, reference), reference);
+        assert_eq!(
+            clock.rebase(103_333, reference + 24_500),
+            reference + 20_000
+        );
+        assert_eq!(
+            clock.rebase(148_333, reference + 72_000),
+            reference + 65_000
+        );
+        assert_eq!(
+            clock.rebase(148_333, reference + 90_000),
+            reference + 90_000
+        );
+        assert_eq!(clock.rebase(0, reference + 100_000), reference + 100_000);
+        assert_eq!(
+            clock.rebase(20_000, reference + 121_000),
+            reference + 120_000
+        );
+        assert_eq!(
+            clock.rebase(8_000_000, reference + 140_000),
+            reference + 140_000
+        );
+        assert_eq!(
+            clock.rebase(8_020_000, reference + 170_000),
+            reference + 160_000
+        );
+        assert_eq!(
+            clock.rebase(u64::MAX, reference + 180_000),
+            reference + 180_000
+        );
+        assert_eq!(clock.rebase(1, reference + 200_000), reference + 200_000);
+    }
+
+    #[test]
+    fn decoder_timing_preserves_pts_order_and_fences_stale_generations() {
+        let origin = Some(Instant::now());
+        let at = |media_us| FrameTime { origin, media_us };
+        let mut times = FrameTimes::default();
+        times.push(500, at(1_000_000));
+        times.push(700, at(1_000_200));
+        assert_eq!(times.take(700, false), at(1_000_200));
+        assert_eq!(times.take(600, false), FrameTime::default());
+        assert_eq!(times.take(500, false), at(1_000_000));
+        for i in 0..66 {
+            times.push(i, at(i + 100));
+        }
+        assert_eq!(times.take(0, false), FrameTime::default());
+        assert_eq!(
+            times.take(33_334, true),
+            FrameTime {
+                origin: None,
+                media_us: 102
+            }
+        );
+        assert_eq!(times.take(50_001, true).media_us, 103);
+        times.clear();
+        assert_eq!(times.take(65, false), FrameTime::default());
+        assert_eq!(times.take(0, true), FrameTime::default());
+    }
+
     #[test]
     fn video_config_must_match_current_source() {
         let mode = Geometry {
@@ -441,6 +676,182 @@ mod recovery_tests {
         );
         Ok((stats, valid, attempts))
     }
+    #[test]
+    fn profile_change_keeps_transport_and_requires_verified_new_descriptor() -> Result<()> {
+        for valid in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mut io = TcpStream::connect(listener.local_addr()?)?;
+            let worker = std::thread::spawn(move || -> Result<()> {
+                let mut peer = listener.accept()?.0;
+                peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut buf = vec![];
+                for seq in 1..=5 {
+                    Header::receive(&mut peer, &mut buf)?.expect(Kind::Ping, 0, seq)?;
+                    let mut pong = Header::new(Kind::Pong, 0, seq);
+                    pong.pts_us = 2_000_000;
+                    pong.send(&mut peer, &[])?;
+                }
+                Header::receive(&mut peer, &mut buf)?.expect(Kind::Stream, 17, 0)?;
+                let fields =
+                    |v: [u32; 6]| v.into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+                Header::new(Kind::Display, 17, 0)
+                    .send(&mut peer, &fields([1, 1280, 720, 0, 1280, 720]))?;
+                Header::receive(&mut peer, &mut buf)?.expect(Kind::Profile, 17, 1)?;
+                assert_eq!(
+                    buf,
+                    [640u32, 360, 30, 2_000_000]
+                        .into_iter()
+                        .flat_map(u32::to_be_bytes)
+                        .collect::<Vec<_>>()
+                );
+                let mut ack = Header::new(Kind::ProfileStatus, 17, 1);
+                ack.pts_us = 2_000_100;
+                ack.send(&mut peer, &buf)?;
+                if valid {
+                    Header::new(Kind::VideoConfig, 17, 0)
+                        .send(&mut peer, &fields([0, 1280, 720, 0, 640, 360]))?;
+                }
+                let mut stamp = Header::new(Kind::Stamp, 17, 0);
+                stamp.pts_us = 2_000_200;
+                stamp.send(&mut peer, &stamp.pts_us.to_be_bytes())?;
+                if valid {
+                    let mut h = Header::new(Kind::Video, 17, 0);
+                    h.pts_us = 2_000_150;
+                    h.send(
+                        &mut peer,
+                        &[0, 0, 1, 0x67, 9, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 9],
+                    )?;
+                    Header::new(Kind::End, 17, 1).send(&mut peer, &[])?;
+                }
+                Ok(())
+            });
+            let p = Profile::default();
+            p.request(1);
+            let c = Config {
+                display: 17,
+                width: 1280,
+                height: 720,
+                bps: 6_000_000,
+                ..Default::default()
+            };
+            let result = stream_timed(
+                &mut io,
+                c,
+                0,
+                0,
+                StreamExtras {
+                    profile: Some(&p),
+                    adaptive: true,
+                    ..Default::default()
+                },
+                |_, mode, gop, _, _| {
+                    if gop.is_some() {
+                        assert_eq!((mode.width, mode.height), (640, 360));
+                        assert_eq!((mode.native_width, mode.native_height), (1280, 720));
+                    }
+                    Ok(true)
+                },
+            );
+            worker.join().unwrap()?;
+            if valid {
+                assert_eq!(result?.published, 1);
+                assert_eq!(p.current(), 1);
+            } else {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("missing video descriptor")
+                );
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn relative_stream_retains_pcm_track_and_does_not_invent_hud_samples() -> Result<()> {
+        use crate::recording::Recording;
+        const CLOCK: u64 = 7_200_000_000;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut io = TcpStream::connect(listener.local_addr()?)?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let mut peer = listener.accept()?.0;
+            peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut bytes = Vec::new();
+            for seq in 1..=5 {
+                Header::receive(&mut peer, &mut bytes)?.expect(Kind::Ping, 0, seq)?;
+                let mut pong = Header::new(Kind::Pong, 0, seq);
+                pong.pts_us = CLOCK + 200_000;
+                pong.send(&mut peer, &[])?;
+            }
+            Header::receive(&mut peer, &mut bytes)?.expect(Kind::Stream, 0, 0)?;
+            let event = [1u32, 640, 360, 0, 640, 360]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>();
+            Header::new(Kind::Display, 0, 0).send(&mut peer, &event)?;
+            let idr: &[u8] = &[
+                0, 0, 0, 1, 0x67, 0x64, 0, 40, 0xac, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 10,
+            ];
+            let delta: &[u8] = &[0, 0, 1, 0x61, 11];
+            for (seq, pts, encoded, au) in [
+                (0, 83_333, CLOCK, idr),
+                (1, 103_333, CLOCK + 26_000, delta),
+                (2, 148_333, CLOCK + 63_000, delta),
+            ] {
+                let mut stamp = Header::new(Kind::Stamp, 0, seq);
+                stamp.pts_us = encoded + 1000;
+                stamp.send(&mut peer, &encoded.to_be_bytes())?;
+                let mut video = Header::new(Kind::Video, 0, seq);
+                video.pts_us = pts;
+                video.send(&mut peer, au)?;
+            }
+            Header::new(Kind::End, 0, 3).send(&mut peer, &[])?;
+            Ok(())
+        });
+        let path = std::env::temp_dir().join(format!("{}.mp4", crate::session::unique()?));
+        let rec = Recording::create(&path, 0, 25)?;
+        rec.feed.audio(CLOCK, &[0x2a; 1920]);
+        let extras = StreamExtras {
+            record: Some(&rec.feed),
+            ..Default::default()
+        };
+        let mut traces = Vec::new();
+        let stats = stream_timed(
+            &mut io,
+            Config::default(),
+            0,
+            0,
+            extras,
+            |h, _, gop, t, _| {
+                if gop.is_some() {
+                    traces.push((h.pts_us, t.media_us, t.origin));
+                }
+                Ok(true)
+            },
+        )?;
+        worker.join().unwrap()?;
+        rec.finish()?;
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(path)?;
+        assert_eq!(
+            traces,
+            [
+                (83_333, CLOCK, None),
+                (103_333, CLOCK + 20_000, None),
+                (148_333, CLOCK + 65_000, None)
+            ]
+        );
+        assert!(
+            stats
+                .summary("fixture", 0, 0)
+                .contains("invalid_clock_samples=3")
+        );
+        assert!(bytes.windows(4).any(|w| w == b"ipcm"));
+        assert!(bytes.windows(1920).any(|w| w == [0x2a; 1920]));
+        Ok(())
+    }
+
     #[test]
     fn baseline() -> Result<()> {
         let (s, valid, _) = stream_check(CONFIG, false)?;

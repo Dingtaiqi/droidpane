@@ -3,6 +3,20 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Adaptive audio jitter buffer & A/V clock PLL** (`--audio-mode adaptive|legacy`) reducing dual-1080p HEVC dual-record mean A/V skew from `30.686 ms` to `3.492 ms` (at ~33–35 ms extra video wait; `legacy` retained for lowest latency).
+- **Crash-resilient fragmented MP4 (`fMP4`)** and concurrent per-display recording (`--record-format mp4|fmp4`, `--record-dir DIR`, `Alt+R`). Verified decoding 90 committed video frames and 72,000 audio frames after simulated process termination.
+- **Runtime profile switching** (`Alt+1` / `Alt+2` / `Alt+3`) updating resolution, FPS, and bitrate caps without interrupting input or audio sessions.
+- **Per-monitor DPI-aware tiling & layout persistence** (`--layout FILE`, `Alt+T`, `Alt+N`, `Alt+Shift+T`).
+- **Structured JSON Lines telemetry** (`--telemetry FILE|-`).
+
+## [0.3.0] - 2026-12-27
+
+### Added
+- Shared D3D11 multi-display GUI windows (`--displays`), WASAPI shared-mode audio playback (`--audio`, `--volume`, `--mute`), basic MP4 (`ipcm`) recording (`--record`), ABR bitrate feedback (`--no-abr`), and default-display screen-off request (`Alt+O`).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

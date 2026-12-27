@@ -4,6 +4,25 @@ use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind};
 use std::{collections::VecDeque, net::TcpStream, time::Instant};
 
+// Reserve stdout for machine-readable telemetry only when requested.
+// Other runs retain their existing human-readable output streams.
+static JSON_STDOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(windows, test))]
+pub fn reserve_stdout() {
+    JSON_STDOUT.store(true, std::sync::atomic::Ordering::Release);
+}
+pub fn report(args: std::fmt::Arguments<'_>) {
+    if JSON_STDOUT.load(std::sync::atomic::Ordering::Acquire) {
+        eprintln!("{args}");
+    } else {
+        println!("{args}");
+    }
+}
+#[macro_export]
+macro_rules! report {
+    ($($arg:tt)*) => { $crate::telemetry::report(format_args!($($arg)*)) };
+}
+
 pub struct Clock {
     epoch: Instant,
     rtt: u64,
@@ -48,6 +67,25 @@ impl Clock {
         self.epoch
             .checked_add(std::time::Duration::from_micros(received))?
             .checked_sub(std::time::Duration::from_micros(delta))
+    }
+    /// A media-clock fallback only. A relative codec PTS says nothing about
+    /// capture latency, so never feed this estimate into source_time or HUD
+    /// samples. Prefer device encode time, then send time, finally calibrated
+    /// host receipt if both stamps are missing or outside the stream timeout.
+    pub fn media_reference(&self, encoded: u64, sent: u64, received: u64) -> u64 {
+        let recent = |stamp| {
+            stamp != 0
+                && self
+                    .elapsed(received, stamp)
+                    .is_some_and(|d| d <= 6_000_000)
+        };
+        if recent(sent) {
+            if encoded <= sent && recent(encoded) {
+                return encoded;
+            }
+            return sent;
+        }
+        (i128::from(received) - self.offset).clamp(1, i128::from(u64::MAX)) as u64
     }
     fn error(&self, now: u64) -> u64 {
         // Illustrative 200 ppm relative drift allowance plus rounding.
@@ -160,6 +198,27 @@ mod tests {
         assert_eq!(t.encode.report(), "n/a");
         assert_eq!(t.invalid, 1);
     }
+    #[test]
+    fn media_fallback_checks_both_stamps_without_generating_hud_latency() {
+        let mut c = Clock {
+            epoch: Instant::now(),
+            offset: -90_000_000,
+            rtt: 80,
+        };
+        assert_eq!(c.media_reference(90_000_500, 90_000_560, 600), 90_000_500);
+        assert_eq!(c.media_reference(90_000_580, 90_000_560, 600), 90_000_560);
+        assert_eq!(c.media_reference(0, 90_000_560, 600), 90_000_560);
+        assert_eq!(c.media_reference(1, 90_000_560, 600), 90_000_560);
+        assert_eq!(c.media_reference(0, 0, 600), 90_000_600);
+        assert_eq!(c.media_reference(12, u64::MAX, 600), 90_000_600);
+        assert_eq!(c.media_reference(2, 3, 600), 90_000_600);
+        assert!(c.source_time(16_667, 90_000_500, 90_000_560, 600).is_none());
+        c.offset = 15_000;
+        assert_eq!(c.media_reference(0, 0, 600), 1);
+        c.offset = -1;
+        assert_eq!(c.media_reference(0, 0, u64::MAX), u64::MAX);
+    }
+
     #[test]
     fn rolling_quantiles() {
         let mut q = Samples::default();

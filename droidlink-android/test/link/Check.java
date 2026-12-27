@@ -18,6 +18,22 @@ public final class Check {
     public static void main(String[] args) throws Exception {
         if(args.length>0){
             Wire w=new Wire(System.in,System.out);
+            if(args[0].equals("media")){
+                w.read().expect(AUDIO,0,0);
+                PcmOutput pcm=new PcmOutput(w);
+                short[] samples=new short[960];
+                for(int i=0;i<samples.length;i++)samples[i]=(short)(-32768+i*61);
+                pcm.packet(samples,1_020_000,960,1_020_000_000L);
+                pcm.packet(samples,1_020_000,0,0); // Two batched reads, timestamp unavailable.
+                pcm.packet(samples,1_030_000,123456789,Long.MAX_VALUE); // Bad hardware position.
+                pcm.packet(samples,1_140_000,0,0); // Preserve a long discontinuity.
+                try(VideoCommands commands=new VideoCommands(w,17,8000000)){
+                    commands.receive(w.read());
+                    commands.apply(bps->{if(bps!=2000000)throw new AssertionError("bitrate endian");});
+                }
+                new Controls(new ControlsProbe(),17,true).apply(w,w.read());
+                return;
+            }
             if(args[0].equals("controls")){ControlsProbe.run(w);return;}
             if(args[0].equals("files")){
                 try{FilesV2.run(w,w.read());}
@@ -32,10 +48,10 @@ public final class Check {
                 catch(IOException expected){return;}
             }
             if(args[0].equals("wire")){
-                for(int kind:new int[]{PING,ACK,END,GET_CLIP,SET_CLIP,STREAM,TOUCH,PUSH,PULL,FILE_GET,FILE_PUT,PROCEED,BLOCK,DIGEST}){
+                for(int kind:new int[]{PING,ACK,END,GET_CLIP,SET_CLIP,STREAM,TOUCH,PUSH,PULL,FILE_GET,FILE_PUT,PROCEED,BLOCK,DIGEST,PROFILE,ADAPTIVE_AUDIO,LAB_AUDIO}){
                     w.read().expect(kind,7,99);w.empty(ACK,7,99);
                 }
-                for(int[] pair:new int[][]{{PONG,0},{DISPLAY,24},{STAMP,8},{VIDEO,17},{PREFIX,40}}){
+                for(int[] pair:new int[][]{{PONG,0},{DISPLAY,24},{STAMP,8},{VIDEO,17},{PREFIX,40},{PROFILE_STATUS,16}}){
                     w.send(pair[0],0,7,99,123,new byte[pair[1]],pair[1]);
                 }
                 w.send(ERROR,0,0,0,0,"diagnostic".getBytes(java.nio.charset.StandardCharsets.UTF_8),10);

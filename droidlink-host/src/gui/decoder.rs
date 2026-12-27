@@ -39,7 +39,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::{GUID, Interface};
+use windows::core::{AgileReference, GUID, Interface};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,9 +90,37 @@ pub enum PixelFormat {
 #[derive(Clone)]
 pub struct DecoderDevice {
     pub device: ID3D11Device,
-    pub disabled: Arc<AtomicBool>,
+    manager: AgileReference<IMFDXGIDeviceManager>,
+    disabled: Arc<AtomicBool>,
 }
 impl DecoderDevice {
+    /// Initialize once for the full device lifetime. ResetDevice invalidates
+    /// other MFT handles, so attaching a decoder must never call it again.
+    pub fn new(device: &ID3D11Device) -> Result<Self> {
+        let mut token = 0;
+        let mut manager = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        }
+        let manager = manager.context("no DXGI device manager")?;
+        unsafe {
+            manager.ResetDevice(device, token)?;
+        }
+        Ok(Self {
+            device: device.clone(),
+            manager: AgileReference::new(&manager)?,
+            disabled: Arc::default(),
+        })
+    }
+
+    /// Retain the same manager, but let one decoder negotiate a software
+    /// fallback independently of every other display.
+    pub fn for_window(&self) -> Self {
+        Self {
+            disabled: Arc::default(),
+            ..self.clone()
+        }
+    }
     pub fn available(&self) -> bool {
         !self.disabled.load(Ordering::Acquire)
     }
@@ -278,11 +306,7 @@ fn attach_manager(mft: &IMFTransform, device: &DecoderDevice) -> Result<IMFDXGID
             attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
             "MFT does not advertise MF_SA_D3D11_AWARE"
         );
-        let mut token = 0;
-        let mut manager = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-        let manager = manager.context("no DXGI device manager")?;
-        manager.ResetDevice(&device.device, token)?;
+        let manager = device.manager.resolve()?;
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
             .context("MFT_MESSAGE_SET_D3D_MANAGER rejected")?;
         Ok(manager)

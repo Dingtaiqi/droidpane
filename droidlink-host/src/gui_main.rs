@@ -1,6 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "console")]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod abr;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod adaptation;
 #[allow(dead_code)]
 mod adb;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod audio_link;
 #[allow(dead_code)]
 mod bridge;
 #[allow(dead_code)]
@@ -13,12 +19,21 @@ mod interrupt;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod mapping;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mp4;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod profile;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod recording;
 #[allow(dead_code)]
 mod session;
 #[allow(dead_code)]
 mod telemetry;
 #[allow(dead_code)]
 mod video;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wasapi;
 
 use anyhow::Result;
 

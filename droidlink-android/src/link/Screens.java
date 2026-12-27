@@ -10,6 +10,10 @@ import static link.Wire.*;
 final class Screens {
     static final String LAB_PREFIX="DroidPaneLab-";
     static String codecName(String socket){return LAB_PREFIX+socket+"-codec";}
+    static void pinLab(Mode mode,String expected) throws java.io.IOException {
+        if(expected!=null)check(mode!=null && mode.codecBars() && expected.equals(mode.name),
+                "private lab identity changed or disappeared");
+    }
     static final class Mode {
         final int width,height,rotation;
         final String identity,name;
@@ -32,10 +36,12 @@ final class Screens {
         }
     }
     private Map<Integer,Mode> modes=new TreeMap<>();
-    private final int target,boundW,boundH;
+    private final int target;
+    private int boundW,boundH;
     private int eventSeq;
     Screens(int id,int w,int h){target=id;boundW=w;boundH=h;}
     Mode source(){return modes.get(target);}
+    void bounds(int w,int h){boundW=w;boundH=h;}
 
     static int[] activeIds(Object manager) throws ReflectiveOperationException {
         Class<?> cls=manager.getClass();
@@ -43,6 +49,30 @@ final class Screens {
             return (int[])cls.getMethod("getDisplayIds").invoke(manager);
         } catch(NoSuchMethodException unavailable) {
             return (int[])cls.getMethod("getDisplayIds",boolean.class).invoke(manager,false);
+        }
+    }
+
+    // Android's per-display power override leaves the device interactive.
+    // Reset to policy (UNKNOWN) instead of forcing wake/unlock. No power-key
+    // fallback on systems where the scoped request is unavailable or denied.
+    static final class Panel implements AutoCloseable {
+        private final Object manager;
+        private final Method power;
+        private boolean blanked;
+        Panel(Object service) throws ReflectiveOperationException {
+            manager=service;
+            power=manager.getClass().getMethod("requestDisplayPower",int.class,int.class);
+        }
+        synchronized void set(boolean on) throws Exception {
+            boolean blank=!on;
+            if(blanked==blank)return;
+            int state=on?android.view.Display.STATE_UNKNOWN:android.view.Display.STATE_OFF;
+            check(Boolean.TRUE.equals(power.invoke(manager,0,state)),"display power denied");
+            blanked=blank;
+        }
+        @Override public void close(){
+            try {set(true);}
+            catch(Exception denied){System.err.println("display power reset rejected");}
         }
     }
 
@@ -55,6 +85,7 @@ final class Screens {
             manager=cls.getMethod("getInstance").invoke(null);
             info=cls.getMethod("getDisplayInfo",int.class);
         }
+        Panel panel() throws ReflectiveOperationException {return new Panel(manager);}
         Mode source(int id) throws ReflectiveOperationException {
             Object d=info.invoke(manager,id);
             if(d==null)return null;
@@ -72,6 +103,20 @@ final class Screens {
             }
             return new Mode(w,h,c.getField("rotation").getInt(d),identity,name);
         }
+        int findCodecLab(String name) throws Exception {
+            check(name!=null && name.matches(LAB_PREFIX+"dl-[0-9a-f]{32}-codec"),"invalid lab name");
+            int found=-1;
+            for(int id:activeIds(manager)){
+                if(id<=0)continue;
+                Mode mode=source(id);
+                if(mode==null || !name.equals(mode.name))continue;
+                check(found<0,"ambiguous lab display");
+                requireCodecLab(id,name);
+                found=id;
+            }
+            check(found>0,"private lab not found");
+            return found;
+        }
         void requireCodecLab(int id,String name) throws Exception {
             Object d=info.invoke(manager,id);
             check(id>0 && d!=null,"lab display unavailable");
@@ -79,6 +124,12 @@ final class Screens {
             check(c.getField("displayId").getInt(d)==id && c.getField("ownerUid").getInt(d)==2000
                     && (c.getField("flags").getInt(d)&android.view.Display.FLAG_PRIVATE)!=0
                     && name.equals(c.getField("name").get(d)),"invalid lab display");
+        }
+        Map<Integer,Mode> laboratory(int id,String name) throws Exception {
+            requireCodecLab(id,name);
+            Mode selected=source(id);
+            pinLab(selected,name);
+            return Collections.singletonMap(id,selected);
         }
         Map<Integer,Mode> snapshot() throws ReflectiveOperationException {
             Map<Integer,Mode> result=new TreeMap<>();

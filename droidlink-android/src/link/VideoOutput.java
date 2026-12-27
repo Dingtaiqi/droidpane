@@ -145,8 +145,11 @@ final class VideoOutput {
 
     private void send(int flags,long ptsUs,long encodedUs,byte[] data,int size) throws IOException {
         stamp.putLong(0,encodedUs);
-        wire.send(STAMP,0,display,seq,System.nanoTime()/1000,stamp.array(),8);
-        wire.send(VIDEO,flags,display,seq,ptsUs,data,size);
+        // A timed PONG from the command thread may only appear between pairs.
+        synchronized(wire){
+            wire.send(STAMP,0,display,seq,System.nanoTime()/1000,stamp.array(),8);
+            wire.send(VIDEO,flags,display,seq,ptsUs,data,size);
+        }
         seq++;
         lastMessage=clock.getAsLong();
     }

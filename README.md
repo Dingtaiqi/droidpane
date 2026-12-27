@@ -71,13 +71,13 @@ DroidPane targets a different sweet spot: a native Rust host with Windows D3D11/
 | Shared-memory video feed | **Built-in Win32 `DLFB` Annex-B GOP** (`--shm`) | Not built-in (use external tools / V4L2 on Linux) |
 | Resumable file transfer | **Built-in `FilesV2`** (256 KiB chunks, SHA-256 prefix & final verify) | Drag-and-drop push (no prefix resume/hash verify) |
 | Automation SDK | **Zero-dependency `python/droidlink.py`** (loopback IPC) | CLI flags (third-party wrappers) |
-| Audio forwarding | Not yet implemented | Supported (Android 11+) |
+| Audio forwarding | Supported (--audio, adaptive jitter PLL + WASAPI) | Supported (Android 11+) |
 | Native GUI OS support | Windows x64 (Linux x64 CLI / IPC) | Windows, Linux, macOS |
 | Minimum Android API | API 29 (Android 10+) | API 21 (Android 5.0+) |
 
 ## Quick Start (Windows)
 
-1. Download `droidpane-v0.2.0-x86_64-pc-windows-gnu.zip` from [Releases](https://github.com/Dingtaiqi/droidpane/releases/latest) and extract it (single folder, no installer needed).
+1. Download `droidpane-v0.4.0-x86_64-pc-windows-gnu.zip` from [Releases](https://github.com/Dingtaiqi/droidpane/releases/latest) and extract it (single folder, no installer needed).
 2. Enable USB debugging on your Android device (API 29+) and authorize the host via `adb`. Ensure `adb` is on `PATH` (or set the `ADB` environment variable to its full path).
 3. Run:
 
@@ -104,7 +104,25 @@ DroidPane targets a different sweet spot: a native Rust host with Windows D3D11/
 | `Alt+F` or `F11` | Toggle borderless fullscreen (`Esc` exits fullscreen; otherwise forwarded to Android) |
 | `Alt+S` | Save source-resolution PNG screenshot to current directory (no borders/title bar) |
 | `Alt+I` | Toggle FPS, bitrate, decode/present path, latency, and drop stats in title bar |
+| `Alt+M` / `Alt++` / `Alt+-` | Local audio mute toggle / volume ±5% |
+| `Alt+O` | Request screen-off / restore on default display 0 |
+| `Alt+R` | Start/stop recording for the active display window |
+| `Alt+1` / `Alt+2` / `Alt+3` | Live profile switch (Saver / Balanced / Original) |
+| `Alt+T` / `Alt+N` / `Alt+Shift+T` | Re-tile auto panes / rotate monitor / return pane to tiling |
 
+
+### Multi-Display, Audio & Recording (v0.4.0)
+
+```powershell
+.\droidpane-gui.exe --displays 0,2 --audio --volume 65 --codec h264
+.\droidpane-gui.exe --displays 0,2 --audio-mode adaptive --record-dir takes --record-format fmp4 --telemetry session.jsonl --layout panes.layout
+```
+
+- **Multi-display sessions**: `--displays A,B` mirrors up to 16 displays in a single Windows process sharing one D3D11 device, with DPI-aware tiling (`Alt+T` / `Alt+N` / `Alt+Shift+T`) and persistent window placement (`--layout FILE`).
+- **Audio forwarding & A/V sync**: `--audio` captures device playback via WASAPI shared mode. `--audio-mode adaptive` (default for the embedded agent) dynamically adjusts jitter buffering from P95 arrival jitter; `--audio-mode legacy` prioritizes lowest visual delay.
+- **Independent & crash-resilient recording**: `--record-dir DIR` records each display to its own file, `Alt+R` toggles the active window's recording, and `--record-format fmp4` commits ~0.5 s fragments so interrupted recordings remain decodable up to the last committed fragment.
+- **Live quality profiles & ABR**: `Alt+1` / `Alt+2` / `Alt+3` switch between Power-Saver, Balanced, and Original caps (resolution, FPS, bitrate) at runtime without dropping input or audio; `--no-abr` locks a fixed bitrate ceiling.
+- **Structured telemetry**: `--telemetry FILE` (or `-` for stdout) emits JSON Lines (~500 ms interval plus recording/profile/close events).
 ## CLI & Python Automation
 
 ```powershell
