@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **D3D11/DXGI zero-copy hardware decoding** (`IMFDXGIDeviceManager` + `IMFDXGIBuffer::GetResource` -> `ID3D11VideoProcessor` single-pass BT.709 NV12->BGRA) with automatic system-memory NV12 fallback (`--no-dxgi-zero-copy`).
+- **Windows native viewer (`droidpane-gui.exe`)** with Per-Monitor-V2 DPI, borderless fullscreen (`Alt+F` / `F11`), source-resolution WIC PNG screenshots (`Alt+S`), and title-bar telemetry (`Alt+I`).
+- **Desktop input & clipboard**: full keyboard + IME UTF-16 surrogate pair Unicode delivery, scroll wheel (vertical & horizontal), symmetric pinch-to-zoom (`Ctrl+Drag`), `Alt+H` / `Alt+B`, and verified on-demand `Ctrl+C` / `Ctrl+V` clipboard sync (no background polling).
+- **Drag-and-drop `FilesV2` uploads** (`WM_DROPFILES`, 1–32 regular files, 256 KiB chunks, SHA-256 verification, no overwrite).
+- **Hot rotation & resolution switching** via `VIDEO_CONFIG` generation tracking on Android (UID 2000), discarding stale input and pending clipboard copies across display changes.
+- **Private display lab** (`droidlink display-lab --codec-bars`) for bounded end-to-end hardware encoder, color probe, and detached View input verification.
+- **Win32 BT.709 fallback** when Media Foundation omits YUV matrix/range metadata (verified max RGB channel delta 1–2 on 960×540 landscape HEVC).
+- Windows 11 benchmark suite (`--bench`, `--bench-frames`, `--hidden`): 1080p HEVC `398.05 FPS @ 2.56% CPU` (2.98× faster than CPU upload, decode+render P50 `2.25 ms`); 720p H.264 `711.97 FPS @ 2.89% CPU`.
+
+### Changed
+- Generalized build and verification documentation paths.
+- Extended `DLNK` opcodes 22–30 (`KEY`, `TEXT`, `COPY`, `CLIP_TEXT`, `REJECTED`, `SCROLL`, `PASTE`, `VIDEO_CONFIG`, `CANCEL_TOUCH`).
+
+## [0.1.0] - 2026-12-26
+
+### Added
+- Zero-root, zero-APK ephemeral DEX agent (`UID 2000`) deployed from memory over ADB `sync:` with random abstract sockets and RAII cleanup.
+- Framed `DLNK` v1 protocol (28-byte big-endian header, max 8 MiB payload) with Rust/JVM cross-language conformance tests.
+- Hardware H.264/HEVC multi-display capture via `DisplayManager` and `MediaCodec`, Annex-B GOP ring buffer, and Win32 named shared memory (`DLFB` v2) with mutex and `-Retired` event.
+- Multi-touch snapshot engine (up to 10 fingers) with interpolation and `LIVE_TOUCH` persistent session support.
+- `FilesV2` resumable file transfer (256 KiB blocks, SHA-256 prefix + full-file verification) and CLI `push`/`pull`/`clip-get`/`clip-set`.
+- Loopback IPC server and stdlib-only Python SDK (`python/droidlink.py`).
+- Dual-licensed under MIT OR Apache-2.0.

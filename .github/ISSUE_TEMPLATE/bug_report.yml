@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a crash, rendering issue, protocol error, or device compatibility problem
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: DroidPane version / commit
+      placeholder: v0.2.0 (or git commit hash)
+    validations:
+      required: true
+  - type: input
+    id: host-os
+    attributes:
+      label: Host OS & GPU
+      placeholder: Windows 11 24H2 x64, NVIDIA RTX 3060 (driver ...) / Ubuntu 24.04 x64
+    validations:
+      required: true
+  - type: input
+    id: android-info
+    attributes:
+      label: Android device, version & SDK
+      placeholder: Pixel 8 / Android 15 (SDK 35)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`droidlink doctor` output"
+      render: text
+      placeholder: state=device Android=15 sdk=35 agent=not-deployed root=off
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & flags used
+      render: shell
+      placeholder: .\droidpane-gui.exe --display 0 --codec h264 --width 720 --height 1280 --fps 60
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Expected vs. actual behavior & logs
+      description: Paste relevant stderr/stdout output or note whether `--no-dxgi-zero-copy` changes the result.
+    validations:
+      required: true

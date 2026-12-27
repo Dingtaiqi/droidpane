@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a new capability, platform backend, or developer ergonomics improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do with DroidPane that is hard or unsupported today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Keep DroidPane's constraints in mind (zero-root UID 2000, no APK install, offline-capable Rust build).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      required: false
