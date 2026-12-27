@@ -55,7 +55,7 @@ Win32 GUI ─ 消息泵及后台会话 ┤
 
 ## 离线编译与测试矩阵
 
-CT 104 已核验 JDK 21、Android 36/37.0、build-tools 36.0.0/36.1.0、Rust 1.100.1、Windows GNU target 与离线 Cargo 缓存。锁文件固定依赖。通过上级 serial 全局互斥构建，jobs=2。JDK → javac → D8 → JAR，Rust include_bytes! 嵌入。
+参考构建环境：JDK 21、Android SDK 36/37.0、build-tools 36.0.0/36.1.0、Rust 1.100.1、Windows GNU target 与离线 Cargo 缓存。锁文件固定依赖，构建并发限制 `jobs=2`。JDK → javac → D8 → JAR，Rust include_bytes! 嵌入。
 
 1. Rust 测试覆盖黄金帧、短读、截断、类型与长度错误、多屏路由、指针顺序、插值端点、流校验与错误路径。
 2. JVM 测试检查同一协议、状态机、传输分块与异常。离线 DEX 构建检查产物。

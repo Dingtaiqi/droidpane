@@ -31,22 +31,22 @@
 
 ## 构建和离线复验
 
-CT 104 的工作目录为 `/root/work/pve-projects/droidlink-rs`。使用上级目录的 `serial` 串行执行所有构建和测试。它持有跨仓库文件锁并设置 `CARGO_BUILD_JOBS=2`。仓库 `.cargo/config.toml` 也固定 jobs 与离线模式。使用已缓存的依赖和 Cargo.lock，不依赖联网、Gradle 或 Android Studio。其他机器需预装这些工具和依赖，在单独构建时可移除命令前的 `../serial`。
+仓库 `.cargo/config.toml` 固定了 `CARGO_BUILD_JOBS=2` 与离线模式，使用已缓存依赖和 `Cargo.lock`，不依赖联网、Gradle 或 Android Studio。请预装 JDK 21、Android SDK/build-tools 与 Rust 工具链。
 
 先构建 Java。脚本使用 JDK 21、Android SDK platform 36 和 build-tools 36.0.0，在 `target/android` 产生 `classes.dex` 和 `droidlink-agent.jar`。Rust 构建需要此 JAR，修改 Java 后必须重新运行脚本。集成测试还需 Python 3。
 
 ```bash
-../serial ./droidlink-android/build.sh
-../serial cargo fmt --all -- --check
-../serial cargo test --offline --locked --workspace
-../serial cargo clippy --offline --locked --workspace --all-targets -- -D warnings
-../serial cargo clippy --offline --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-../serial cargo build --release --offline --locked --workspace
-../serial cargo build --release --offline --locked --target x86_64-pc-windows-gnu
-../serial bash conformance/run.sh
-../serial cargo build --offline --locked --release --target x86_64-pc-windows-gnu --example codec-check
-../serial target/release/droidlink self-test 1024
-../serial target/release/droidlink self-test --stress 16384
+./droidlink-android/build.sh
+cargo fmt --all -- --check
+cargo test --offline --locked --workspace
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+cargo clippy --offline --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+cargo build --release --offline --locked --workspace
+cargo build --release --offline --locked --target x86_64-pc-windows-gnu
+bash conformance/run.sh
+cargo build --offline --locked --release --target x86_64-pc-windows-gnu --example codec-check
+target/release/droidlink self-test 1024
+target/release/droidlink self-test --stress 16384
 ```
 
 Windows 使用 `target/x86_64-pc-windows-gnu/release/` 下的 `droidlink.exe` 和 `droidpane-gui.exe`，两者都内嵌同一 Agent。不需要将 JAR、源码或缓存拷到 Windows。CLI 使用 `PATH` 中的 adb，或将 `ADB` 环境变量设置为本机 adb 可执行文件全路径。支持本机默认 5037、`ANDROID_ADB_SERVER_PORT` 或 `ADB_SERVER_SOCKET=tcp:127.0.0.1:PORT`。
