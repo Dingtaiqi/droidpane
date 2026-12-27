@@ -1,6 +1,33 @@
 //! Cooperative shutdown. The signal handler never runs ADB or unwinds other
 //! threads. The owner closes its stream, joins the watcher and runs cleanup.
-pub use crate::interrupt::requested as cancelled;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+// A viewer owns just its own sessions. Only a real process interrupt is global.
+// Watchers explicitly inherit this scope because thread locals do not propagate.
+thread_local! {
+    static LOCAL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+pub fn cancelled() -> bool {
+    crate::interrupt::requested()
+        || LOCAL.with_borrow(|flag| flag.as_ref().is_some_and(|s| s.load(Ordering::Acquire)))
+}
+#[cfg(any(windows, test))]
+pub fn scoped<T>(stop: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL.set(self.0.take());
+        }
+    }
+    let _restore = Restore(LOCAL.replace(Some(stop)));
+    f()
+}
 use anyhow::{Result, ensure};
 use std::{
     net::{Shutdown, TcpStream},
@@ -23,7 +50,9 @@ impl Watcher {
         let mut launch = agent.try_clone()?;
         launch.set_nonblocking(true)?;
         let (stop, rx) = mpsc::channel();
+        let scope = LOCAL.with_borrow(Clone::clone);
         let worker = thread::spawn(move || {
+            LOCAL.set(scope);
             use std::io::{ErrorKind, Read};
             let mut b = [0; 1024];
             let mut ended = None;
@@ -93,6 +122,36 @@ pub fn wait(mut delay: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_one_view_only_interrupts_its_own_watcher() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let pair = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let b = listener.accept().unwrap().0;
+            b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            (a, b)
+        };
+        let (io1, mut p1) = pair();
+        let (io2, mut p2) = pair();
+        let (agent1, _guard1) = pair();
+        let (agent2, _guard2) = pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _a = scoped(stop.clone(), || Watcher::new(&io1, &agent1).unwrap());
+        let _b = scoped(Arc::default(), || Watcher::new(&io2, &agent2).unwrap());
+        stop.store(true, Ordering::Release);
+        assert_eq!(p1.read(&mut [0u8]).unwrap(), 0);
+        assert!(!cancelled());
+        (&io2).write_all(b"v4").unwrap();
+        let mut second = [0; 2];
+        p2.read_exact(&mut second).unwrap();
+        assert_eq!(&second, b"v4");
+        scoped(stop, || assert!(cancelled()));
+        assert!(!cancelled());
+    }
     #[test]
     fn capped_backoff() {
         assert_eq!(

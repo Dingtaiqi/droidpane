@@ -235,13 +235,26 @@ pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
 
 /// Run the bounded private display fixture with the bundled agent only. It
 /// never opens a forwarding rule or operates on the user's default display.
-pub fn display_lab(adb: &Adb, seconds: u32, codec_bars: bool) -> Result<String> {
+pub fn display_lab(
+    adb: &Adb,
+    seconds: u32,
+    codec_bars: bool,
+    size: Option<&str>,
+) -> Result<String> {
     ensure!(
         (4..=52).contains(&seconds),
         "lab duration must be 4..52 seconds"
     );
+    // Whitelist the full token before interpolation in the app_process request.
+    let arg = match (codec_bars, size) {
+        (true, Some(s @ ("1280x720" | "720x1280" | "1920x1080" | "1080x1920"))) => {
+            format!(" --codec-bars {s}")
+        }
+        (true, None) => " --codec-bars".into(),
+        (false, None) => String::new(),
+        _ => anyhow::bail!("expected a fixed 720p or 1080p private display"),
+    };
     let d = Deployment::create(adb.pinned()?, None)?;
-    let arg = if codec_bars { " --codec-bars" } else { "" };
     let suffix = if codec_bars { "-codec" } else { "" };
     let mut proc = d.adb.service(&format!(
         "exec:CLASSPATH={} app_process / link.DisplayLab {} {}{arg}",

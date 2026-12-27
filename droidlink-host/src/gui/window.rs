@@ -151,8 +151,9 @@ pub fn invalidate() {
         }
     }
 }
-pub fn current_copy(epoch: u64) -> bool {
-    state(|s| s.view.is_some() && s.input.as_ref().is_some_and(|q| q.current(epoch)))
+pub fn current_copy(hwnd: HWND, epoch: u64) -> bool {
+    (unsafe { GetForegroundWindow() } == hwnd)
+        && state(|s| s.view.is_some() && s.input.as_ref().is_some_and(|q| q.current(epoch)))
 }
 fn pointer(hwnd: HWND, msg: u32, lp: LPARAM) {
     let (x, y) = coords(lp);
@@ -334,7 +335,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE => {
-            state(|st| st.text = Characters::default());
+            state(|st| {
+                st.text = Characters::default();
+                // A late clipboard reply from a background display must not
+                // overwrite text in the newly focused window.
+                if msg == WM_KILLFOCUS
+                    && let Some(q) = &st.input
+                {
+                    q.invalidate();
+                }
+            });
             cancel_drag();
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => pointer(hwnd, msg, lp),

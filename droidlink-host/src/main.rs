@@ -26,7 +26,7 @@ Offline
 Read-only ADB (never deploys)
   displays | doctor [--stress] | adb-bench [MiB]
 Agent (temporary shell JAR, no root)
-  display-lab SECONDS [--codec-bars]    4..52 s temporary private test display
+  display-lab SECONDS [--codec-bars [WxH]]    4..52 s private display (fixed 720p/1080p or rolling)
   touch X Y
   swipe X Y END_X END_Y MS
   pinch CENTER_X CENTER_Y R0 R1 MS
@@ -233,8 +233,13 @@ impl Options {
             #[cfg(windows)]
             ["frame-info", name] => mapping::inspect(name),
             ["ipc"] => ipc::run(self),
-            ["display-lab", n] => session::display_lab(&self.adb, n.parse()?, false),
-            ["display-lab", n, "--codec-bars"] => session::display_lab(&self.adb, n.parse()?, true),
+            ["display-lab", n] => session::display_lab(&self.adb, n.parse()?, false, None),
+            ["display-lab", n, "--codec-bars"] => {
+                session::display_lab(&self.adb, n.parse()?, true, None)
+            }
+            ["display-lab", n, "--codec-bars", size] => {
+                session::display_lab(&self.adb, n.parse()?, true, Some(size))
+            }
             ["gui", params @ ..] => {
                 let owned: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
                 gui::run_gui(&owned)?;

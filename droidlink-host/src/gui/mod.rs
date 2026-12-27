@@ -553,14 +553,15 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         }
         fn spawn(&mut self, job: impl FnOnce(Arc<AtomicBool>) + Send + 'static) {
             let stop = self.stop.clone();
-            self.jobs.push(thread::spawn(move || job(stop)));
+            self.jobs.push(thread::spawn(move || {
+                control::scoped(stop.clone(), || job(stop))
+            }));
         }
     }
     impl Drop for Workers {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            // Also interrupt a pending READY or a socket blocked on a long file.
-            crate::interrupt::shutdown();
+            // Session watchers and READY loops observe this viewer's cancellation scope.
             for job in self.jobs.drain(..) {
                 if job.join().is_err() {
                     eprintln!("GUI worker stopped unexpectedly");
@@ -782,7 +783,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                 }
                 Feedback::Copied(epoch, version, text) => {
-                    if !window::current_copy(epoch) {
+                    if !window::current_copy(hwnd, epoch) {
                         continue;
                     }
                     match native::write_clipboard(hwnd, version, &text) {
