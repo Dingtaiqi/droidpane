@@ -1,6 +1,8 @@
 //! Low-latency H.264 / HEVC video decoders for Windows:
 //! 1. Native Windows Media Foundation MFT (hardware preferred, zero external deps).
 //! 2. Low-latency FFmpeg subprocess pipe (fallback + full HEVC/AV compatibility).
+use super::color::{Aperture, crop_nv12, validate_size};
+pub use super::color::{ColorSpace, nv12_to_bgra};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -82,30 +84,6 @@ pub enum PixelFormat {
     Bgra,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColorSpace {
-    pub bt709: bool,
-    pub full_range: bool,
-}
-
-impl Default for ColorSpace {
-    fn default() -> Self {
-        Self {
-            bt709: true,
-            full_range: false,
-        }
-    }
-}
-
-impl ColorSpace {
-    pub fn for_size(width: u32, height: u32) -> Self {
-        Self {
-            bt709: width >= 1280 || height >= 720,
-            full_range: false,
-        }
-    }
-}
-
 /// One immediate context is shared by MFT and the UI. The renderer enables
 /// ID3D11Multithread protection before making the device available here.
 #[derive(Clone)]
@@ -184,60 +162,6 @@ pub fn create_decoder(
     }
 }
 
-fn validate_size(w: u32, h: u32) -> Result<()> {
-    ensure!(
-        (2..=16384).contains(&w)
-            && (2..=16384).contains(&h)
-            && w.is_multiple_of(2)
-            && h.is_multiple_of(2),
-        "invalid NV12 dimensions {w}x{h}"
-    );
-    Ok(())
-}
-
-/// Convert tightly packed NV12 (`w*h` Y + `w*h/2` UV) to BGRA32 using the frame color space.
-pub fn nv12_to_bgra(
-    nv12: &[u8],
-    width: u32,
-    height: u32,
-    stride: u32,
-    cs: ColorSpace,
-    out: &mut Vec<u8>,
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let s = stride as usize;
-    let y_plane = &nv12[..s * h];
-    let uv_plane = &nv12[s * h..];
-    out.resize(w * h * 4, 255);
-    // Fixed-point (<< 8) coefficients for BT.709 / BT.601 in studio or full range.
-    let (y_off, y_mul, rv, gu, gv, bu) = match (cs.bt709, cs.full_range) {
-        (true, false) => (16, 298, 459, -55, -136, 541),
-        (true, true) => (0, 256, 403, -48, -120, 475),
-        (false, false) => (16, 298, 409, -100, -208, 516),
-        (false, true) => (0, 256, 359, -88, -183, 454),
-    };
-    for row in 0..h {
-        let y_row = &y_plane[row * s..row * s + w];
-        let uv_row = &uv_plane[(row / 2) * s..];
-        let dst = &mut out[row * w * 4..(row + 1) * w * 4];
-        for (col, &y_byte) in y_row.iter().enumerate() {
-            let y = (i32::from(y_byte) - y_off).max(0) * y_mul;
-            let uv_idx = (col / 2) * 2;
-            let u = i32::from(uv_row[uv_idx]) - 128;
-            let v = i32::from(uv_row[uv_idx + 1]) - 128;
-            let r = ((y + rv * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((y + gu * u + gv * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((y + bu * u + 128) >> 8).clamp(0, 255) as u8;
-            let p = col * 4;
-            dst[p] = b;
-            dst[p + 1] = g;
-            dst[p + 2] = r;
-            dst[p + 3] = 255;
-        }
-    }
-}
-
 /// Generate a smooth animated NV12 test frame for `--demo` without external files.
 pub fn generate_demo_nv12(width: u32, height: u32, frame_idx: u64, buf: &mut Vec<u8>) {
     let w = width as usize;
@@ -305,15 +229,6 @@ impl Drop for ComMfGuard {
     }
 }
 
-/// Coded surfaces may include macroblock padding (e.g. 1088 for 1080p).
-/// MF reports the display aperture independently of its buffer stride.
-#[derive(Clone, Copy)]
-struct Aperture {
-    left: u32,
-    top: u32,
-    width: u32,
-    height: u32,
-}
 fn aperture(media: &IMFMediaType, w: u32, h: u32, expected: (u32, u32)) -> Aperture {
     for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
         let mut bytes = [0u8; size_of::<MFVideoArea>()];
@@ -797,26 +712,6 @@ fn copy_nv12_from_buffer(
         buf.Unlock()?;
     }
     result
-}
-
-fn crop_nv12(src: &[u8], pitch: usize, coded_height: usize, v: Aperture) -> Result<Vec<u8>> {
-    let (w, h) = (v.width as usize, v.height as usize);
-    let (left, top) = (v.left as usize, v.top as usize);
-    ensure!(
-        src.len() >= pitch * (coded_height + coded_height / 2)
-            && pitch >= left + w
-            && coded_height >= top + h,
-        "short MF NV12 sample"
-    );
-    if pitch == w && coded_height == h {
-        return Ok(src[..w * (h + h / 2)].to_vec());
-    }
-    let mut out = Vec::with_capacity(w * (h + h / 2));
-    for y in (top..top + h).chain(coded_height + top / 2..coded_height + (top + h) / 2) {
-        let offset = y * pitch + left;
-        out.extend_from_slice(&src[offset..offset + w]);
-    }
-    Ok(out)
 }
 
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {

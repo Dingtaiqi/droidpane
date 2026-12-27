@@ -394,7 +394,7 @@ impl D3D11Renderer {
     }
 
     /// A bench-only read of the *rendered* BGRA output before flip-discard.
-    pub fn probe_frame(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+    pub fn probe_frame(&mut self, frame: &DecodedFrame) -> Result<(Vec<u8>, Vec<u8>)> {
         self.render(frame)?;
         let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
         let vp = self.last_viewport;
@@ -407,8 +407,33 @@ impl D3D11Renderer {
             vp.width,
             vp.height,
         )?;
+        if let Some(vp) = self.video.as_ref() {
+            unsafe {
+                if let Ok(vc1) = vp.video_context.cast::<ID3D11VideoContext1>() {
+                    println!(
+                        "color_vp api=dxgi input={} output={}",
+                        vc1.VideoProcessorGetStreamColorSpace1(&vp.processor, 0).0,
+                        vc1.VideoProcessorGetOutputColorSpace1(&vp.processor).0
+                    );
+                } else {
+                    println!(
+                        "color_vp api=d3d11 input={} output={}",
+                        vp.video_context
+                            .VideoProcessorGetStreamColorSpace(&vp.processor, 0)
+                            ._bitfield,
+                        vp.video_context
+                            .VideoProcessorGetOutputColorSpace(&vp.processor)
+                            ._bitfield
+                    );
+                }
+            }
+        }
+        let nv12 = match &frame.gpu {
+            Some(gpu) => capture::read_surface(&self.context, gpu, frame.width, frame.height)?,
+            None => frame.data.clone(),
+        };
         self.present()?;
-        Ok(pixels)
+        Ok((pixels, nv12))
     }
 
     fn render(&mut self, frame: &DecodedFrame) -> Result<()> {
@@ -890,7 +915,7 @@ impl D3D11Renderer {
             if sw == w {
                 dst.copy_from_slice(src);
             } else {
-                for (x, p) in dst.chunks_exact_mut(4).enumerate() {
+                for (x, p) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let off = x * sw / w * 4;
                     p.copy_from_slice(&src[off..off + 4]);
                 }

@@ -1,6 +1,7 @@
 //! Local, file-free decode -> D3D11 flip-model benchmarks. One case per run.
 //! FFmpeg only synthesizes the compressed fixture. The reported path comes
 //! from the surfaces that the renderer actually consumed.
+use super::color::PATCHES;
 use super::decoder::{Codec, ColorSpace, DecodedFrame, DecoderChoice, create_decoder};
 use super::renderer::D3D11Renderer;
 use anyhow::{Context, Result, bail, ensure};
@@ -12,17 +13,6 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 const WARMUP: u32 = 8;
-// BT.709 studio YCbCr and its independent full-range RGB reference.
-// Saturated red/green detect a BT.601 matrix, gray endpoints catch range errors.
-const PATCHES: [([u8; 3], [u8; 3]); 6] = [
-    ([16, 128, 128], [0, 0, 0]),
-    ([235, 128, 128], [255, 255, 255]),
-    ([63, 102, 240], [255, 0, 0]),
-    ([173, 42, 26], [0, 255, 0]),
-    ([32, 240, 118], [0, 0, 255]),
-    ([126, 128, 128], [128, 128, 128]),
-];
-
 fn fixture(width: u32, height: u32) -> String {
     use std::fmt::Write;
     let mut graph = String::new();
@@ -33,7 +23,7 @@ fn fixture(width: u32, height: u32) -> String {
     // Nearest-neighbour expands each discrete YUV code without RGB conversions.
     let _ = write!(
         graph,
-        "scale={width}:{height}:flags=neighbor[patch];testsrc2=s={width}x{height}:r=60[base];[base][patch]overlay=enable='lte(n,2)':format=yuv420"
+        "scale={width}:{height}:flags=neighbor[patch];testsrc2=s={width}x{height}:r=60[base];[base][patch]overlay=enable='lte(n,2)':format=yuv420,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     );
     graph
 }
@@ -75,14 +65,6 @@ fn encode(
             &count.to_string(),
             "-pix_fmt",
             "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
             "-c:v",
             encoder,
             "-g",
@@ -170,7 +152,10 @@ fn cpu_ticks() -> Result<u64> {
 }
 
 fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
-    let pixels = renderer.probe_frame(frame)?;
+    let (pixels, nv12) = renderer.probe_frame(frame)?;
+    let (src_w, src_h) = (frame.width as usize, frame.height as usize);
+    let mut decoded = Vec::new();
+    let mut source_error = 0;
     let vp = renderer.last_viewport();
     let (w, h) = (vp.width as usize, vp.height as usize);
     ensure!(
@@ -179,7 +164,15 @@ fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
     );
     let mut max_error = 0;
     let mut observed = Vec::new();
-    for (index, (_, expected)) in PATCHES.iter().enumerate() {
+    for (index, (codes, expected)) in PATCHES.iter().enumerate() {
+        let x = src_w * (index * 2 + 1) / (PATCHES.len() * 2);
+        let row = src_h / 2;
+        let uv = src_h * src_w + (row / 2) * src_w + (x & !1);
+        let yuv = [nv12[row * src_w + x], nv12[uv], nv12[uv + 1]];
+        for (x, y) in yuv.iter().zip(codes) {
+            source_error = source_error.max(x.abs_diff(*y));
+        }
+        decoded.push(format!("{}-{}-{}", yuv[0], yuv[1], yuv[2]));
         let offset = ((h / 2) * w + w * (index * 2 + 1) / (PATCHES.len() * 2)) * 4;
         let bgr = &pixels[offset..offset + 3];
         let rgb = [bgr[2], bgr[1], bgr[0]];
@@ -188,6 +181,10 @@ fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
         }
         observed.push(format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
     }
+    println!(
+        "color_source yuv={} max_code_error={source_error}",
+        decoded.join(",")
+    );
     println!(
         "color_probe path={} matrix={} range={} output=rgb-full reference=bt709-limited rgb={} max_error={} tolerance=12",
         renderer.path(),
@@ -204,7 +201,7 @@ fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
         observed.join(","),
         max_error
     );
-    Ok(max_error)
+    Ok(max_error.max(source_error))
 }
 
 #[derive(Default)]
