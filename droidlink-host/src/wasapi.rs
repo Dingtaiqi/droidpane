@@ -94,6 +94,7 @@ struct Stats {
     played: u64,
     underruns: u64,
     missing: u64,
+    rebuffer: u64,
     dropped: u64,
     measured: u64,
     delay_us: u128,
@@ -132,6 +133,8 @@ struct Mixer {
     // Fractional position in the first packet, never in endpoint frames.
     phase: f64,
     running: bool,
+    reserve_us: i64,
+    stable_us: u64,
     ppm: i32,
     stats: Stats,
 }
@@ -142,6 +145,8 @@ impl Mixer {
             queue: VecDeque::with_capacity(BUFFERED_PACKETS),
             phase: 0.0,
             running: false,
+            reserve_us: 0,
+            stable_us: 0,
             ppm: 0,
             stats: Stats {
                 latency: vec![0; 251],
@@ -201,7 +206,12 @@ impl Mixer {
     /// of video during pause, rotation or decoder restart.
     fn regulate(&mut self, skew: Option<i64>, quantum_us: u64) {
         let queued = (self.available() * US / f64::from(RATE)) as i64;
-        let target = 15_000 + (quantum_us / 2).min(5_000) as i64;
+        self.stable_us += quantum_us;
+        if self.stable_us >= 8_000_000 {
+            self.stable_us = 0;
+            self.reserve_us = (self.reserve_us - 1000).max(0);
+        }
+        let target = 15_000 + (quantum_us / 2).min(5_000) as i64 + self.reserve_us;
         // Never spend the entire jitter reserve to chase an earlier video
         // frame. With a lagging video clock we can add at most 15 ms.
         let goal = target + skew.unwrap_or(0).clamp(-8_000, 30_000) / 2;
@@ -262,15 +272,19 @@ impl Mixer {
             self.discard();
         }
         let mut skew = self.skew(video, now, padding_us);
-        while self.queue.len() > 2 && (self.queue.len() > 5 || skew.is_some_and(|us| us < -45_000))
+        while self.queue.len() > 4 && (self.queue.len() > 5 || skew.is_some_and(|us| us < -65_000))
         {
             self.discard();
             skew = self.skew(video, now, padding_us);
         }
-        // Starting with two source packets absorbs a normal 10 ms recording
-        // burst. Startup and recovery silence are not underrun events.
+        // Two packets absorb a normal 10 ms delivery cadence. A HAL that
+        // supplies several packets in one burst together with USB jitter
+        // needs additional headroom. Count recovery silence separately.
         if !self.running {
-            if self.queue.len() < 2 {
+            if self.queue.len() < 2 + usize::from(self.reserve_us > 0) {
+                if self.stats.underruns > 0 {
+                    self.stats.rebuffer += count as u64;
+                }
                 return 0;
             }
             self.running = true;
@@ -295,6 +309,8 @@ impl Mixer {
                 self.stats.underruns += 1;
                 self.stats.missing += (count - played) as u64;
                 self.running = false;
+                self.reserve_us = (self.reserve_us + 6000).min(12000);
+                self.stable_us = 0;
                 self.ppm = 0;
                 break;
             }
@@ -434,6 +450,9 @@ mod tests {
         for i in 12..14 {
             m.push(block(i, None));
         }
+        assert_eq!(m.render(&mut out, STEREO, timing(now), 1.0), 0);
+        assert_eq!(m.stats.rebuffer, 3 * 480);
+        m.push(block(14, None));
         assert_eq!(m.render(&mut out, STEREO, timing(now), 1.0), 480);
         assert!(m.running);
     }

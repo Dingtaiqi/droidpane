@@ -294,7 +294,14 @@ fn low_period(client: &IAudioClient, format: &Mix, rate: u32) -> Result<u32> {
     let desired = (rate * 3).div_ceil(1000).max(min);
     let target = desired.div_ceil(step).saturating_mul(step).min(default);
     unsafe {
-        modern.InitializeSharedAudioStream(EVENT_FLAGS, target, format.0, None)?;
+        // IAudioClient3 rejects NOPERSIST on some engines. Only request
+        // event callbacks here. Gain remains a local PCM transformation.
+        modern.InitializeSharedAudioStream(
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            target,
+            format.0,
+            None,
+        )?;
     }
     Ok(target)
 }
@@ -516,7 +523,7 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
     println!(
         concat!(
             "audio_render backend=wasapi-event events={} packets={} played_frames={} underruns={} ",
-            "missing_frames={} dropped_packets={} writer_overflow={} late_drop={} pending_packets={} ",
+            "missing_frames={} rebuffer_frames={} dropped_packets={} writer_overflow={} late_drop={} pending_packets={} ",
             "e2e_basis=capture_to_endpoint_padding e2e_samples={} e2e_mean_us={} e2e_p50_ms={} e2e_p95_ms={} e2e_p99_ms={} ",
             "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={}"
         ),
@@ -525,6 +532,7 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
         s.played,
         s.underruns,
         s.missing,
+        s.rebuffer,
         rejected + s.dropped,
         rejected,
         s.dropped,
