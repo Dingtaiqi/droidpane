@@ -36,6 +36,9 @@ final class Data {
     }
     static void putText(String text) throws Exception {
         clipboard("setPrimaryClip",ClipData.newPlainText("DroidPane",text));
+        // A successful binder return is also possible when the system silently
+        // declines the write. Never acknowledge success or paste stale data.
+        check(text.equals(plainText(currentClip())),"clipboard unavailable");
     }
     static ClipData currentClip() throws Exception {
         return (ClipData)clipboard("getPrimaryClip",null);

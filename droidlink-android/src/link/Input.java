@@ -103,7 +103,10 @@ final class Input implements Controls.Target {
             LabChannel.send(initial.name,display,e);
             return;
         }
-        check(Boolean.TRUE.equals(inject.invoke(manager,e,1)),"input rejected");
+        // Wait until a paste has been dispatched before overwriting the
+        // clipboard for a later IME commit. Pointer updates only wait for acceptance.
+        int mode=e instanceof KeyEvent && ((KeyEvent)e).getKeyCode()==KeyEvent.KEYCODE_PASTE ? 2 : 1;
+        check(Boolean.TRUE.equals(inject.invoke(manager,e,mode)),"input rejected");
     }
 
     static KeyEvent keyEvent(int action,int code,int meta){
@@ -131,8 +134,6 @@ final class Input implements Controls.Target {
         }
         verify(display);
         Data.putText(s);
-        // Android may silently deny a clipboard write. Never paste a stale clip.
-        check(s.equals(Data.plainText(Data.currentClip())),"clipboard unavailable");
         key(display,KeyEvent.KEYCODE_PASTE,0);
     }
 
