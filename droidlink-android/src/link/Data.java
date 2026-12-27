@@ -34,12 +34,18 @@ final class Data {
         }
         throw new IOException("clipboard API not available");
     }
+    static void putText(String text) throws Exception {
+        clipboard(ClipData.newPlainText("DroidPane",text));
+    }
+    static ClipData currentClip() throws Exception {
+        return clipboard(null);
+    }
     static void run(Wire w,Frame f) throws Exception {
         f.expect(f.type,0,0);
         if(f.type==SET_CLIP){
             ByteArrayOutputStream buf=new ByteArrayOutputStream();
             w.receive(buf,CHUNK);
-            clipboard(ClipData.newPlainText("DroidLink",utf8(buf.toByteArray())));
+            putText(utf8(buf.toByteArray()));
             w.empty(ACK,0,0);
         } else if(f.type==GET_CLIP){
             ClipData c=clipboard(null);

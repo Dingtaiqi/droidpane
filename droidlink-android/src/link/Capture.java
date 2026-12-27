@@ -76,6 +76,7 @@ final class Capture {
                 .invoke(null,"DroidLink",width,height,display,surface);
             check(mirror!=null,"mirror unavailable");
             encoder.start();
+            video.configuration(screens.source(),width,height);
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             while(video.running()){
                 if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w)) return;

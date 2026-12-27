@@ -157,6 +157,38 @@ pub fn stream(
     reconnects: u8,
     mut sink: impl FnMut(Header, Geometry, Option<&Gop>) -> Result<bool>,
 ) -> Result<Stats> {
+    stream_timed(io, cfg, rtt, reconnects, |h, mode, gop, _, _| {
+        sink(h, mode, gop)
+    })
+}
+
+fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
+    let expected = [
+        codec,
+        mode.native_width,
+        mode.native_height,
+        mode.rotation,
+        mode.width,
+        mode.height,
+    ];
+    ensure!(
+        data.len() == 24
+            && data
+                .chunks_exact(4)
+                .zip(expected)
+                .all(|(a, b)| a == b.to_be_bytes()),
+        "encoder/display configuration mismatch"
+    );
+    Ok(())
+}
+
+pub fn stream_timed(
+    io: &mut TcpStream,
+    cfg: Config,
+    rtt: u128,
+    reconnects: u8,
+    mut sink: impl FnMut(Header, Geometry, Option<&Gop>, Option<Instant>, u64) -> Result<bool>,
+) -> Result<Stats> {
     io.set_read_timeout(Some(Duration::from_secs(6)))?;
     let clock = Clock::sync(io)?;
     let mut stats = Stats {
@@ -182,7 +214,7 @@ pub fn stream(
         // A slow consumer may hold the shared mutex when a display is
         // removed. Retry even on PONGs with no new video until it clears.
         if let Some((event, mode)) = invalidation
-            && sink(event, mode, None)?
+            && sink(event, mode, None, None, stats.bytes)?
         {
             invalidation = None;
         }
@@ -204,8 +236,34 @@ pub fn stream(
                         .get(&cfg.display)
                         .copied()
                         .unwrap_or_default();
-                    invalidation = (!sink(marker, mode, None)?).then_some((marker, mode));
+                    invalidation =
+                        (!sink(marker, mode, None, None, stats.bytes)?).then_some((marker, mode));
                 }
+                continue;
+            }
+            Kind::VideoConfig => {
+                // A descriptor shares the next video sequence and starts a
+                // fresh decoder generation even on a 180-degree turn.
+                marker.expect(Kind::VideoConfig, cfg.display, stats.packets)?;
+                let mode = *screens
+                    .active
+                    .get(&cfg.display)
+                    .ok_or_else(|| anyhow::anyhow!("inactive display configuration"))?;
+                verify_config(&data, cfg.codec, mode)?;
+                gop.reset();
+                invalidation =
+                    (!sink(marker, mode, None, None, stats.bytes)?).then_some((marker, mode));
+                eprintln!(
+                    "video_config display={} seq={} native={}x{} encoded={}x{} rotation={} codec={}",
+                    cfg.display,
+                    stats.packets,
+                    mode.native_width,
+                    mode.native_height,
+                    mode.width,
+                    mode.height,
+                    90 * mode.rotation,
+                    cfg.codec
+                );
                 continue;
             }
             Kind::Pong => {
@@ -230,7 +288,12 @@ pub fn stream(
         let ready = gop.push(h, &data)?;
         let mut published = false;
         if ready {
-            published = sink(h, mode, Some(&gop))?;
+            let origin =
+                stats
+                    .metrics
+                    .clock
+                    .source_time(h.pts_us, encoded, marker.pts_us, received);
+            published = sink(h, mode, Some(&gop), origin, stats.bytes + data.len() as u64)?;
             if published {
                 invalidation = None;
                 stats.published += 1;
@@ -239,7 +302,7 @@ pub fn stream(
             }
         } else {
             if gop.configuration_changed() {
-                invalidation = (!sink(h, mode, None)?).then_some((h, mode));
+                invalidation = (!sink(h, mode, None, None, stats.bytes)?).then_some((h, mode));
             }
             if gop.has_picture() {
                 stats.waiting += 1;
@@ -279,6 +342,28 @@ pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_config_must_match_current_source() {
+        let mode = Geometry {
+            native_width: 1440,
+            native_height: 3200,
+            rotation: 2,
+            width: 576,
+            height: 1280,
+        };
+        let bytes = [1u32, 1440, 3200, 2, 576, 1280]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        assert!(verify_config(&bytes, 1, mode).is_ok());
+        assert!(verify_config(&bytes, 0, mode).is_err());
+        assert!(verify_config(&bytes[..23], 1, mode).is_err());
+        for idx in [3, 7, 11, 15, 19, 23] {
+            let mut wrong = bytes.clone();
+            wrong[idx] ^= 1;
+            assert!(verify_config(&wrong, 1, mode).is_err());
+        }
+    }
     #[test]
     fn rejects_unsupported_geometry() {
         let c = Config::default();

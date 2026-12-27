@@ -18,6 +18,7 @@ public final class Check {
     public static void main(String[] args) throws Exception {
         if(args.length>0){
             Wire w=new Wire(System.in,System.out);
+            if(args[0].equals("controls")){ControlsProbe.run(w);return;}
             if(args[0].equals("files")){
                 try{FilesV2.run(w,w.read());}
                 catch(Exception e){

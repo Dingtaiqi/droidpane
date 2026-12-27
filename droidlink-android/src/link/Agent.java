@@ -43,6 +43,7 @@ public final class Agent {
         if(args.length==1 && args[0].equals("--debug-root")){
             DebugRoot.probe();return;
         }
+        check(android.os.Process.myUid()==2000,"DroidPane requires the ADB shell UID");
         check(args.length==1 && args[0].matches("dl-[0-9a-f]{32}"),"invalid socket name");
         Runtime.getRuntime().addShutdownHook(new Thread(()->cleanup(args[0])));
         try {run(args);} finally {cleanup(args[0]);}

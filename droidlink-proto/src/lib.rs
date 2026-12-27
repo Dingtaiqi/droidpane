@@ -1,4 +1,5 @@
 //! DroidLink wire v1. All integers use network byte order.
+pub mod controls;
 pub mod file;
 pub mod gop;
 pub mod touch;
@@ -37,15 +38,52 @@ pub enum Kind {
     Prefix,
     Proceed,
     LiveTouch,
+    Key,
+    Text,
+    Copy,
+    ClipText,
+    Rejected,
+    Scroll,
+    Paste,
+    VideoConfig,
+    CancelTouch,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 21] = [
-            Ping, Pong, Ack, Error, Stream, Video, End, Touch, Push, Pull, Block, Digest, SetClip,
-            GetClip, Stamp, Display, FilePut, FileGet, Prefix, Proceed, LiveTouch,
+        const KINDS: [Kind; 30] = [
+            Ping,
+            Pong,
+            Ack,
+            Error,
+            Stream,
+            Video,
+            End,
+            Touch,
+            Push,
+            Pull,
+            Block,
+            Digest,
+            SetClip,
+            GetClip,
+            Stamp,
+            Display,
+            FilePut,
+            FileGet,
+            Prefix,
+            Proceed,
+            LiveTouch,
+            Key,
+            Text,
+            Copy,
+            ClipText,
+            Rejected,
+            Scroll,
+            Paste,
+            VideoConfig,
+            CancelTouch,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -91,7 +129,12 @@ impl Header {
                 Stamp => n == 8,
                 FilePut | FileGet => (10..=4105).contains(&n),
                 Prefix => n == 40,
-                Proceed | LiveTouch => n == 0,
+                Proceed | LiveTouch | Copy | CancelTouch => n == 0,
+                Key => n == 8,
+                Scroll => n == 16,
+                VideoConfig => n == 24,
+                Rejected => n == 4,
+                Text | ClipText | Paste => (1..=MAX_CLIP as usize).contains(&n),
             },
             "invalid {:?} length {n}",
             self.kind
@@ -187,7 +230,7 @@ mod tests {
         assert_eq!(Header::decode(&raw)?, (h, 0));
         assert!(h.encode(1).is_err());
         assert_eq!(Kind::try_from(21)?, Kind::LiveTouch);
-        assert!(Kind::try_from(22).is_err());
+        assert!(Kind::try_from(31).is_err());
         Ok(())
     }
     #[test]

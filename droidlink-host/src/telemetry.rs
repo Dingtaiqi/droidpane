@@ -37,6 +37,18 @@ impl Clock {
     pub fn now(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64
     }
+    /// Estimate a source presentation time in the host monotonic domain.
+    /// Do not carry relative codec timestamps into the desktop latency HUD.
+    pub fn source_time(&self, pts: u64, encoded: u64, sent: u64, received: u64) -> Option<Instant> {
+        if pts == 0 || encoded < pts || encoded - pts > 5_000_000 || sent < encoded {
+            return None;
+        }
+        self.elapsed(received, sent)?;
+        let delta = self.elapsed(received, pts)?;
+        self.epoch
+            .checked_add(std::time::Duration::from_micros(received))?
+            .checked_sub(std::time::Duration::from_micros(delta))
+    }
     fn error(&self, now: u64) -> u64 {
         // Illustrative 200 ppm relative drift allowance plus rounding.
         self.rtt.div_ceil(2) + now.div_ceil(5000) + 2
@@ -138,6 +150,11 @@ mod tests {
         assert_eq!(c.elapsed(600, 9_000_500), Some(100));
         assert_eq!(c.elapsed(500, 9_000_700), None);
         assert_eq!(c.error(10_000_000), 2052);
+        assert_eq!(
+            c.source_time(9_000_050, 9_000_100, 9_000_200, 500),
+            Some(c.epoch + std::time::Duration::from_micros(50))
+        );
+        assert_eq!(c.source_time(50, 9_000_100, 9_000_200, 500), None);
         let mut t = Telemetry::new(c);
         t.record(12, 9_000_000, 9_000_000, 0, true);
         assert_eq!(t.encode.report(), "n/a");

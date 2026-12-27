@@ -34,6 +34,15 @@ final class VideoOutput {
         return duration==0 || clock.getAsLong()-start<duration;
     }
 
+    // This descriptor does not consume the sequence number of the next
+    // STAMP + VIDEO pair. It is emitted after every successful restart.
+    void configuration(Screens.Mode mode,int width,int height) throws IOException {
+        ByteBuffer data=ByteBuffer.allocate(24);
+        data.putInt(hevc?1:0).putInt(mode.width).putInt(mode.height)
+            .putInt(mode.rotation).putInt(width).putInt(height);
+        wire.send(VIDEO_CONFIG,0,display,seq,System.nanoTime()/1000,data.array(),24);
+    }
+
     void heartbeat() throws IOException {
         long now=clock.getAsLong();
         if(now-lastMessage>=1000){

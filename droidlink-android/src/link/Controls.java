@@ -1,0 +1,70 @@
+package link;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import static link.Wire.*;
+
+/** Validate before invoking Android. A denied operation never returns a previous clip. */
+final class Controls {
+    interface Target {
+        void key(int display,int code,int meta) throws Exception;
+        void text(int display,String text,boolean paste) throws Exception;
+        String copy(int display) throws Exception;
+        void scroll(int display,int x,int y,int vertical,int horizontal) throws Exception;
+        void cancel() throws Exception;
+    }
+    private final Target target;
+    private final int display;
+    private int next=1;
+    Controls(Target target,int display){this.target=target;this.display=display;}
+    private static void reject(Wire w,Frame f,int id) throws IOException {
+        w.send(REJECTED,0,f.display,f.seq,0,ByteBuffer.allocate(4).putInt(id).array(),4);
+    }
+    void apply(Wire wire,Frame f) throws IOException {
+        f.expect(f.type,display,next);
+        check(f.us==0,"input timestamp must be zero");
+        if(++next==0)next=1;
+        ByteBuffer data=ByteBuffer.wrap(f.data);
+        int code=0,meta=0,x=0,y=0,v=0,h=0;
+        String text=null;
+        switch(f.type){
+            case KEY:
+                code=data.getInt();meta=data.getInt();
+                check(code>=1 && code<=337 && (meta & ~0x11003)==0,"invalid key");
+                break;
+            case SCROLL:
+                x=data.getInt();y=data.getInt();v=data.getInt();h=data.getInt();
+                check(x>=0 && x<65536 && y>=0 && y<65536 && (v!=0 || h!=0)
+                    && v>=-32768 && v<=32768 && h>=-32768 && h<=32768,"invalid wheel");
+                break;
+            case TEXT: case PASTE:
+                text=StandardCharsets.UTF_8.newDecoder().decode(data).toString();
+                check(!text.isEmpty() && text.indexOf(0)<0,"invalid text");
+                break;
+            case COPY: case CANCEL_TOUCH:break;
+            default:throw new IOException("unknown control");
+        }
+        byte[] reply=null;
+        try {
+            switch(f.type){
+                case KEY: target.key(display,code,meta);break;
+                case SCROLL: target.scroll(display,x,y,v,h);break;
+                case TEXT: case PASTE: target.text(display,text,f.type==PASTE);break;
+                case COPY:
+                    String s=target.copy(display);
+                    check(s!=null && s.length()>0 && s.length()<=CHUNK && s.indexOf(0)<0,"no fresh text");
+                    reply=s.getBytes(StandardCharsets.UTF_8);
+                    check(reply.length<=CHUNK,"copy too large");
+                    break;
+                case CANCEL_TOUCH: target.cancel();break;
+            }
+        } catch(Exception failure) {
+            // Do not include content or binder exception messages on the wire.
+            reject(wire,f,f.type==COPY || f.type==PASTE || f.type==TEXT?1:2);
+            return;
+        }
+        if(reply==null)wire.empty(ACK,display,f.seq);
+        else wire.send(CLIP_TEXT,0,display,f.seq,0,reply,reply.length);
+    }
+}

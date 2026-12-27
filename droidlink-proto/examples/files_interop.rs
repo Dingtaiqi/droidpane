@@ -156,6 +156,57 @@ fn files(dir: &Path) -> Result<()> {
     println!("PASS JVM no publication on corrupt digest + empty upload");
     Ok(())
 }
+fn controls() -> Result<()> {
+    use droidlink_proto::controls::{CTRL, Command::*, Reply, SHIFT};
+    jvm("controls", |io| {
+        Header::new(Kind::LiveTouch, 17, 0).send(io, &[])?;
+        let mut buf = vec![];
+        Header::receive(io, &mut buf)?.expect(Kind::Ack, 17, 0)?;
+        for (i, (cmd, want)) in [
+            (
+                Key {
+                    code: 66,
+                    meta: CTRL | SHIFT,
+                },
+                Reply::Done,
+            ),
+            (
+                Scroll {
+                    x: 144,
+                    y: 450,
+                    vertical: -240,
+                    horizontal: 60,
+                },
+                Reply::Done,
+            ),
+            (Text("中文 😀".into()), Reply::Done),
+            (Copy, Reply::Clipboard("选区 🐧".into())),
+            (Copy, Reply::Unavailable),
+            (Paste("粘贴\n中😀".into()), Reply::Done),
+            (Key { code: 67, meta: 0 }, Reply::InputRejected),
+            (CancelTouch, Reply::Done),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = i as u32 + 1;
+            cmd.send(io, 17, seq)?;
+            ensure!(cmd.reply(io, 17, seq)? == want, "wrong reply at {seq}");
+        }
+        Header::receive(io, &mut buf)?.expect(Kind::VideoConfig, 17, 0)?;
+        ensure!(
+            buf == [1u32, 3200, 1440, 1, 1280, 576]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    })?;
+    println!(
+        "PASS opcodes 21..30 control results, Unicode, denial, scroll, gesture cancel and VIDEO_CONFIG"
+    );
+    Ok(())
+}
 fn protocol() -> Result<()> {
     jvm("wire", |io| {
         for (kind, n) in [
@@ -214,5 +265,6 @@ fn main() -> Result<()> {
     fs::create_dir(&path)?;
     let dir = Work(path);
     protocol()?;
+    controls()?;
     files(&dir.0)
 }
