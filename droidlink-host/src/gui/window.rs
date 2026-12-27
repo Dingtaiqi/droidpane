@@ -49,6 +49,8 @@ struct State {
     drag: Option<Drag>,
     text: Characters,
     capture: bool,
+    mute: bool,
+    volume_delta: i32,
     hide_stats: bool,
     status: Option<(String, Instant)>,
 }
@@ -72,6 +74,14 @@ pub fn connect(input: InputQueue, upload: SyncSender<Vec<PathBuf>>) {
 }
 pub fn status(text: impl Into<String>) {
     state(|st| st.status = Some((text.into(), Instant::now())));
+}
+pub fn audio_keys() -> (bool, i32) {
+    state(|s| {
+        (
+            std::mem::take(&mut s.mute),
+            std::mem::take(&mut s.volume_delta),
+        )
+    })
 }
 pub fn take_capture() -> bool {
     state(|st| std::mem::take(&mut st.capture))
@@ -235,13 +245,18 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
     }
     if alt && !ctrl {
         match vk {
-            0x46 | 0x48 | 0x42 | 0x53 | 0x49 | 0x4f => {
+            0x46 | 0x48 | 0x42 | 0x53 | 0x49 | 0x4f | 0x4d | 0xbb | 0xbd | 0x6b | 0x6d => {
                 if !repeating {
                     match vk {
                         0x46 => toggle(hwnd),
                         0x48 => key(3, 0),
                         0x42 => key(4, 0),
                         0x53 => state(|st| st.capture = true),
+                        0x4d => state(|st| st.mute = !st.mute),
+                        0xbb | 0x6b => state(|st| st.volume_delta = (st.volume_delta + 5).min(200)),
+                        0xbd | 0x6d => {
+                            state(|st| st.volume_delta = (st.volume_delta - 5).max(-200))
+                        }
                         0x4f => {
                             send(Action::TogglePower);
                         }
@@ -630,6 +645,11 @@ pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
     ensure!(state(|st| st.saved.is_some()), "Alt+F enter");
     alt(0x46);
     ensure!(state(|st| st.saved.is_none()), "Alt+F exit");
+    alt(0x4d);
+    alt(0xbb);
+    ensure!(audio_keys() == (true, 5), "Alt+M / Alt+plus");
+    alt(0xbd);
+    ensure!(audio_keys() == (false, -5), "Alt+minus");
     alt(0x53);
     ensure!(take_capture(), "Alt+S");
     ensure!(

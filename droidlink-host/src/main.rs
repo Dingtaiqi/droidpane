@@ -1,4 +1,7 @@
+mod abr;
+mod adaptation;
 mod adb;
+mod audio_link;
 mod bridge;
 mod control;
 mod data;
@@ -7,10 +10,14 @@ mod interrupt;
 mod ipc;
 #[cfg(windows)]
 mod mapping;
+mod mp4;
 mod offline;
+mod recording;
 mod session;
 mod telemetry;
 mod video;
+#[cfg(any(windows, test))]
+mod wasapi;
 use anyhow::{Context, Result, bail, ensure};
 use droidlink_proto::{
     file::{Phase, Progress},
@@ -37,7 +44,8 @@ Agent (temporary shell JAR, no root)
   stream [options]                   continuous until Ctrl+C
   stream-bench [--seconds N] [options]   1..600 seconds, default 5
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
-              [--codec h264|hevc] [--retries N]
+              [--codec h264|hevc] [--retries N] [--no-abr]
+              [--record FILE.mp4 [--audio]]   original video + optional PCM, new file
   ipc                               local Python client endpoint
   gui [options]                     native Windows D3D11 viewer/controller
 Privileged opt-in
@@ -115,12 +123,93 @@ impl Options {
         Ok((c, retries))
     }
     fn stream(&self, params: &[&str], continuous: bool) -> Result<String> {
-        let (c, retries) = self.stream_options(params, continuous)?;
+        let mut record = None;
+        let mut audio = false;
+        let mut adaptive = self.jar.is_none();
+        let mut pairs = Vec::new();
+        let mut options = params;
+        while !options.is_empty() {
+            match options {
+                ["--audio", rest @ ..] => {
+                    audio = true;
+                    options = rest;
+                }
+                ["--no-abr", rest @ ..] => {
+                    adaptive = false;
+                    options = rest;
+                }
+                ["--abr", rest @ ..] => {
+                    adaptive = true;
+                    options = rest;
+                }
+                ["--record", file, rest @ ..] => {
+                    ensure!(
+                        record.is_none() && !file.is_empty(),
+                        "choose one recording path"
+                    );
+                    record = Some(std::path::Path::new(file));
+                    options = rest;
+                }
+                [k, v, rest @ ..] => {
+                    pairs.extend([*k, *v]);
+                    options = rest;
+                }
+                _ => bail!("missing stream option value"),
+            }
+        }
+        ensure!(
+            !audio || record.is_some(),
+            "stream --audio requires --record, use gui --audio for playback"
+        );
+        let (c, retries) = self.stream_options(&pairs, continuous)?;
         let pinned = self.adb.pinned()?;
+        let recording = record
+            .map(|p| recording::Recording::create(p, c.codec, c.fps))
+            .transpose()?;
+        let audio_worker = if audio {
+            let feed = recording.as_ref().context("no recording")?.feed.clone();
+            match audio_link::Receiver::spawn(
+                pinned.clone(),
+                self.jar.clone(),
+                audio_link::Status::default(),
+                move |pts, _, data| feed.audio(pts, data),
+            ) {
+                Ok(worker) => Some(worker),
+                Err(e) => {
+                    eprintln!("audio unavailable: {e:#}; continuing with video");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let extras = video::StreamExtras {
+            record: recording.as_ref().map(|r| &r.feed),
+            adaptive,
+            overwrites: None,
+        };
+        let result = self.run_stream(&pinned, c, retries, extras);
+        drop(audio_worker);
+        if let Some(output) = recording {
+            output.finish()?;
+        }
+        if continuous && control::cancelled() {
+            Ok("stream stopped".to_owned())
+        } else {
+            result
+        }
+    }
+    fn run_stream(
+        &self,
+        pinned: &adb::Adb,
+        c: video::Config,
+        retries: u8,
+        extras: video::StreamExtras<'_>,
+    ) -> Result<String> {
         for attempt in 0..=retries {
             control::active()?;
-            let result = Session::open(&pinned, self.jar.as_deref())
-                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt));
+            let result = Session::open(pinned, self.jar.as_deref())
+                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt, extras));
             match result {
                 Err(e) if attempt < retries && !control::cancelled() => {
                     let delay = control::backoff(attempt);
@@ -289,10 +378,7 @@ impl Options {
             ["clip-set", text] => data::set_clip(&mut self.session()?.io, text),
             ["clip-get"] => data::get_clip(&mut self.session()?.io),
             ["stream-bench", params @ ..] => self.stream(params, false),
-            ["stream", params @ ..] => match self.stream(params, true) {
-                Err(_) if control::cancelled() => Ok("stream stopped".to_owned()),
-                result => result,
-            },
+            ["stream", params @ ..] => self.stream(params, true),
             _ => bail!("{USAGE}"),
         }
     }

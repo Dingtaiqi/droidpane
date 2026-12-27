@@ -53,7 +53,15 @@ mod win {
         native,
         window::{self, Window, pump_messages},
     };
-    use crate::{adb::Adb, control, data, mapping::ShmReader, session::Session, video};
+    use crate::{
+        adb::Adb,
+        audio_link, control, data,
+        mapping::ShmReader,
+        recording::{Feed, Recording},
+        session::Session,
+        video,
+        wasapi::Output,
+    };
     use anyhow::{Context, Result, bail, ensure};
     use droidlink_proto::Kind;
     use std::collections::VecDeque;
@@ -79,6 +87,13 @@ mod win {
         displays: Vec<u32>,
         lab_fixed: bool,
         close_first: Option<u32>,
+        lab_abr: bool,
+        adaptive: Option<bool>,
+        record: Option<PathBuf>,
+        audio: bool,
+        volume: u32,
+        muted: bool,
+        media: Media,
         jar: Option<String>,
         width: u32,
         height: u32,
@@ -105,6 +120,13 @@ mod win {
                 displays: vec![],
                 lab_fixed: false,
                 close_first: None,
+                lab_abr: false,
+                adaptive: None,
+                record: None,
+                audio: false,
+                volume: 100,
+                muted: false,
+                media: Media::default(),
                 jar: None,
                 width: 720,
                 height: 1280,
@@ -135,7 +157,13 @@ mod win {
   --width PX             Video width (default 720)
   --height PX            Video height (default 1280)
   --fps N                Target FPS (default 60)
-  --bitrate BPS          Video bitrate (default 8000000)
+  --bitrate BPS          Video bitrate ceiling (default 8000000)
+  --no-abr               Keep the fixed video bitrate
+  --audio                Duplicate allowed playback to one WASAPI output
+  --volume 0..200        Local gain in percent (enables audio, default 100)
+  --mute                 Start locally muted (enables audio)
+  --record FILE.mp4      Record first display and optional original PCM
+  --lab-abr              Slow down a hidden color fixture for 2 seconds
   --codec h264|hevc      Codec (default h264)
   --decoder auto|mf|ffmpeg  Decoder backend (default auto)
   --vsync                Enable DXGI VSync
@@ -152,6 +180,7 @@ mod win {
 
 Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
          Alt+I statistics | Alt+O panel on/off (display 0) | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
+         Alt+M local mute | Alt+Plus / Alt+Minus volume
          Right back | Middle home | Wheel scroll | Drop files into Download";
 
     impl GuiOpts {
@@ -175,6 +204,30 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         o.display = o.displays[0];
                     }
                     "--lab-fixed" => o.lab_fixed = true,
+                    "--lab-abr" => o.lab_abr = true,
+                    "--no-abr" => o.adaptive = Some(false),
+                    "--abr" => o.adaptive = Some(true),
+                    "--audio" => o.audio = true,
+                    "--no-audio" => o.audio = false,
+                    "--mute" => {
+                        o.audio = true;
+                        o.muted = true;
+                    }
+                    "--volume" => {
+                        i += 1;
+                        o.volume = args.get(i).context("missing volume percentage")?.parse()?;
+                        ensure!(o.volume <= 200, "volume is a percentage (0..200)");
+                        o.audio = true;
+                    }
+                    "--record" => {
+                        i += 1;
+                        let path = args.get(i).context("missing MP4 file name")?;
+                        ensure!(
+                            !path.is_empty() && o.record.is_none(),
+                            "choose one MP4 file name"
+                        );
+                        o.record = Some(PathBuf::from(path));
+                    }
                     "--lab-close-first" => {
                         i += 1;
                         o.close_first = Some(args.get(i).context("missing close time")?.parse()?);
@@ -328,12 +381,76 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 o.lab_drop.is_none() || o.displays.len() == 1,
                 "one target for the lab file"
             );
+            ensure!(
+                matches!(o.mode, Mode::Live)
+                    || (!o.audio && o.record.is_none() && o.adaptive.is_none()),
+                "audio, recording and ABR require live mode"
+            );
+            ensure!(
+                !o.lab_abr
+                    || (o.lab_fixed
+                        && o.live_seconds.is_some_and(|n| n >= 10)
+                        && o.adaptive != Some(false)),
+                "lab ABR requires a fixed, timed lab of at least 10 s"
+            );
             Ok(Some(o))
         }
     }
 
+    #[derive(Clone, Default)]
+    struct Media {
+        feed: Option<Feed>,
+        status: audio_link::Status,
+        speaker: Option<Arc<Output>>,
+    }
+    impl Media {
+        fn audio_keys(&self) {
+            let (mute, delta) = window::audio_keys();
+            if !mute && delta == 0 {
+                return;
+            }
+            let Some(player) = &self.speaker else {
+                window::status("No audio output · use --audio");
+                return;
+            };
+            if mute {
+                window::status(if player.toggle_mute() {
+                    "Audio muted"
+                } else {
+                    "Audio on"
+                });
+            }
+            if delta != 0 {
+                let value = player.adjust_volume(delta);
+                window::status(format!("Volume {value}%"));
+            }
+        }
+    }
+
+    fn audio(opts: &mut GuiOpts) -> Result<audio_link::Receiver> {
+        match Output::new(opts.volume, opts.muted) {
+            Ok(player) => opts.media.speaker = Some(Arc::new(player)),
+            Err(e) => eprintln!("WASAPI unavailable: {e:#}; video and recording continue"),
+        }
+        let player = opts.media.speaker.clone();
+        let feed = opts.media.feed.clone();
+        audio_link::Receiver::spawn(
+            opts.adb.clone(),
+            opts.jar.clone(),
+            opts.media.status.clone(),
+            move |pts, origin, pcm| {
+                if let Some(speaker) = &player {
+                    speaker.push(pts, origin, pcm);
+                }
+                if let Some(feed) = &feed {
+                    feed.audio(pts, pcm);
+                }
+            },
+        )
+    }
+
     pub fn run_gui(args: &[String]) -> Result<()> {
-        let Some(opts) = GuiOpts::parse(args)? else {
+        let Some(mut opts) = GuiOpts::parse(args)? else {
             return Ok(());
         };
         let _mf = ComMfGuard::new()?;
@@ -351,11 +468,41 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         } else {
             None
         };
+        if matches!(opts.mode, Mode::Live) {
+            opts.adb = opts.adb.pinned()?;
+        }
+        let recording = opts
+            .record
+            .as_deref()
+            .map(|path| Recording::create(path, u32::from(opts.codec == Codec::Hevc), opts.fps))
+            .transpose()?;
+        opts.media.feed = recording.as_ref().map(|r| r.feed.clone());
+        let recording = Mutex::new(recording);
+        let _receiver = if opts.audio {
+            match audio(&mut opts) {
+                Ok(worker) => Some(worker),
+                Err(e) => {
+                    eprintln!("audio unavailable: {e:#}; video continues");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let run = |index: usize| -> Result<()> {
             let mut local = opts.clone();
             local.display = opts.displays[index];
+            let writer = if index == 0 {
+                recording.lock().unwrap_or_else(|e| e.into_inner()).take()
+            } else {
+                local.media.feed = None;
+                None
+            };
             let result = run_window(&local, &gpu, &group, index, fixture.as_ref());
             group.close(index);
+            if let Some(output) = writer {
+                output.finish()?;
+            }
             eprintln!(
                 "window_closed display={} ok={}",
                 local.display,
@@ -521,7 +668,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "wrong source PNG dimensions"
                 );
                 println!(
-                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S",
+                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume",
                     bytes.len(),
                     renderer.path()
                 );
@@ -836,16 +983,24 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         jar: Option<&str>,
         cfg: video::Config,
         stop: &AtomicBool,
+        record: Option<Feed>,
+        adaptive: bool,
     ) {
         let mut tries = 0u8;
         let mut retry_delay = 0u8;
         while !stop.load(Ordering::Acquire) && !control::cancelled() {
             let res = Session::open(adb, jar).and_then(|mut session| {
+                let frames = dec.frames.clone();
                 video::stream_timed(
                     &mut session.io,
                     cfg,
                     session.rtt_us,
                     tries,
+                    video::StreamExtras {
+                        record: record.as_ref(),
+                        adaptive,
+                        overwrites: Some(&|| frames.dropped()),
+                    },
                     |h, mode, gop, origin, total| {
                         ensure!(!stop.load(Ordering::Acquire), "session stopped");
                         let Some(g) = gop else {
@@ -962,8 +1117,19 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             };
             let events = interaction(&mut workers, adb.clone(), opts, transfer.clone());
             let jar = opts.jar.clone();
-            workers
-                .spawn(move |stop| stream(&mut make_decoder(), &adb, jar.as_deref(), cfg, &stop));
+            let record = opts.media.feed.clone();
+            let adaptive = opts.adaptive.unwrap_or(jar.is_none());
+            workers.spawn(move |stop| {
+                stream(
+                    &mut make_decoder(),
+                    &adb,
+                    jar.as_deref(),
+                    cfg,
+                    &stop,
+                    record,
+                    adaptive,
+                )
+            });
             Some(events)
         } else if let Mode::Shm(name) = &opts.mode {
             let reader = ShmReader::open(name)?;
@@ -1027,6 +1193,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             {
                 break;
             }
+            opts.media.audio_keys();
+            if opts.lab_abr && index == 0 && (2..4).contains(&start.elapsed().as_secs()) {
+                // Real pressure on this window's single-slot mailbox only.
+                thread::sleep(Duration::from_millis(85));
+            }
             if let Some(rx) = &events {
                 feedback(hwnd, rx, &mut proof);
             }
@@ -1083,6 +1254,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                     let t = renderer.present_frame(&p.frame)?;
                     group.presented(index);
+                    if let Some(player) = &opts.media.speaker
+                        && group.reference(index)
+                    {
+                        player.present(p.frame.pts_us);
+                    }
                     let now = Instant::now();
                     if let Some(last) = last_present {
                         max_gap = max_gap.max(now.duration_since(last).as_micros());
@@ -1159,7 +1335,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 } else {
                     format!("{:.1} ms", percentile(&recent, 0.50) as f64 / 1000.0)
                 };
-                let detail = if active.is_none() {
+                let mut detail = if active.is_none() {
                     "Waiting for display".into()
                 } else {
                     format!(
@@ -1170,6 +1346,22 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         frames.dropped()
                     )
                 };
+                if opts.audio {
+                    let status = opts.media.status.current();
+                    let note = match (&opts.media.speaker, status) {
+                        (None, _) => "WASAPI unavailable".to_owned(),
+                        (Some(_), None) => "Audio connecting".to_owned(),
+                        (Some(player), Some(s)) if s.starts_with("Audio connected") => {
+                            player.summary()
+                        }
+                        (Some(_), Some(s)) => s,
+                    };
+                    detail.push_str(" · ");
+                    detail.push_str(&note);
+                }
+                if opts.media.feed.is_some() {
+                    detail.push_str(" · REC");
+                }
                 let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(text) = progress {
                     window::set_title(hwnd, &format!("{base} · {text}"), "");

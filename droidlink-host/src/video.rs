@@ -1,4 +1,8 @@
-use crate::telemetry::{Clock, Telemetry};
+use crate::{
+    adaptation::Adaptation,
+    recording::Feed,
+    telemetry::{Clock, Telemetry},
+};
 use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind, gop::Gop};
 #[cfg(windows)]
@@ -157,9 +161,14 @@ pub fn stream(
     reconnects: u8,
     mut sink: impl FnMut(Header, Geometry, Option<&Gop>) -> Result<bool>,
 ) -> Result<Stats> {
-    stream_timed(io, cfg, rtt, reconnects, |h, mode, gop, _, _| {
-        sink(h, mode, gop)
-    })
+    stream_timed(
+        io,
+        cfg,
+        rtt,
+        reconnects,
+        StreamExtras::default(),
+        |h, mode, gop, _, _| sink(h, mode, gop),
+    )
 }
 
 fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
@@ -184,11 +193,26 @@ fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct StreamExtras<'a> {
+    pub record: Option<&'a Feed>,
+    pub adaptive: bool,
+    pub overwrites: Option<&'a dyn Fn() -> u64>,
+}
+impl StreamExtras<'_> {
+    fn drops(&self, stats: &Stats) -> u64 {
+        self.overwrites
+            .map_or(0, |read| read())
+            .saturating_add(u64::from(stats.dropped))
+    }
+}
+
 pub fn stream_timed(
     io: &mut TcpStream,
     cfg: Config,
     rtt: u128,
     reconnects: u8,
+    extras: StreamExtras<'_>,
     mut sink: impl FnMut(Header, Geometry, Option<&Gop>, Option<Instant>, u64) -> Result<bool>,
 ) -> Result<Stats> {
     io.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -209,6 +233,14 @@ pub fn stream_timed(
     let mut data = vec![];
     let start = Instant::now();
     let mut reported = start;
+    let mut previous = None;
+    let mut adaptation = Adaptation::new(
+        extras.adaptive,
+        cfg.display,
+        cfg.bps,
+        cfg.fps,
+        extras.drops(&stats),
+    );
     Header::new(Kind::Stream, cfg.display, 0).send(io, &cfg.encode()?)?;
     loop {
         crate::control::active()?;
@@ -268,6 +300,14 @@ pub fn stream_timed(
                 );
                 continue;
             }
+            Kind::BitrateStatus => {
+                adaptation.status(marker, &data)?;
+                continue;
+            }
+            Kind::Pong if marker.pts_us != 0 => {
+                adaptation.pong(io, marker, extras.drops(&stats))?;
+                continue;
+            }
             Kind::Pong => {
                 marker.expect(Kind::Pong, cfg.display, stats.packets)?;
                 continue;
@@ -295,7 +335,16 @@ pub fn stream_timed(
                     .metrics
                     .clock
                     .source_time(h.pts_us, encoded, marker.pts_us, received);
+            if let Some(feed) = extras.record {
+                feed.video(
+                    mode,
+                    if h.pts_us > 0 { h.pts_us } else { encoded },
+                    &gop,
+                    &mut previous,
+                );
+            }
             published = sink(h, mode, Some(&gop), origin, stats.bytes + data.len() as u64)?;
+            adaptation.frame(io, stats.metrics.clock.now().saturating_sub(received))?;
             if published {
                 invalidation = None;
                 stats.published += 1;
@@ -325,7 +374,13 @@ pub fn stream_timed(
     ensure!(stats.published > 0, "no complete decodable GOP published");
     Ok(stats)
 }
-pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Result<String> {
+pub fn real(
+    io: &mut TcpStream,
+    cfg: Config,
+    rtt: u128,
+    reconnects: u8,
+    extras: StreamExtras<'_>,
+) -> Result<String> {
     #[cfg(windows)]
     let mut publisher = crate::mapping::Publisher::new(cfg.display, cfg.codec)?;
     #[cfg(windows)]
@@ -333,7 +388,7 @@ pub fn real(io: &mut TcpStream, cfg: Config, rtt: u128, reconnects: u8) -> Resul
         println!("mapping={}", publisher.name);
         io::stdout().flush()?;
     }
-    let stats = stream(io, cfg, rtt, reconnects, |_h, _mode, _gop| {
+    let stats = stream_timed(io, cfg, rtt, reconnects, extras, |_h, _mode, _gop, _, _| {
         #[cfg(windows)]
         return publisher.publish(_h, _mode, _gop);
         #[cfg(not(windows))]

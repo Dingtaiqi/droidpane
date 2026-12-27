@@ -36,6 +36,13 @@ impl Group {
         Self((0..n).map(|_| Counter::default()).collect())
     }
 
+    pub fn reference(&self, index: usize) -> bool {
+        self.0
+            .iter()
+            .position(|c| !c.closed.load(Ordering::Acquire) && c.frames.load(Ordering::Relaxed) > 0)
+            == Some(index)
+    }
+
     pub fn presented(&self, index: usize) {
         let own = &self.0[index];
         own.frames.fetch_add(1, Ordering::Relaxed);
@@ -94,7 +101,9 @@ mod tests {
         group.presented(0);
         group.presented(1);
         group.presented(0);
+        assert!(group.reference(0) && !group.reference(1));
         group.close(0);
+        assert!(!group.reference(0) && group.reference(1));
         assert!(group.report(&[3, 4], true, false).is_err());
         group.presented(1);
         assert!(group.report(&[3, 4], true, false).is_ok());

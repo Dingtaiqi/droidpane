@@ -17,7 +17,6 @@ pub fn cancelled() -> bool {
     crate::interrupt::requested()
         || LOCAL.with_borrow(|flag| flag.as_ref().is_some_and(|s| s.load(Ordering::Acquire)))
 }
-#[cfg(any(windows, test))]
 pub fn scoped<T>(stop: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Arc<AtomicBool>>);
     impl Drop for Restore {
