@@ -676,7 +676,16 @@ impl D3D11Renderer {
 
             upload.input_view.clone()
         };
-        if let Some(rtv) = &self.rtv {
+        // A validated, opaque NV12 surface covering the entire client
+        // replaces every RGB pixel in VideoProcessorBlt below. The swap
+        // chain ignores alpha. A failed blit returns before Present and
+        // both CPU fallback paths still clear their target.
+        if !self.last_viewport.direct_frame_fills_target(
+            (self.client_w, self.client_h),
+            (frame.width, frame.height),
+            gpu.map(|g| (g.left, g.top)),
+        ) && let Some(rtv) = &self.rtv
+        {
             unsafe {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);

@@ -46,6 +46,24 @@ impl Viewport {
         }
     }
 
+    /// A single opaque NV12 stream replaces the whole flip buffer only
+    /// on this direct, unscaled path. None denotes the upload path.
+    pub(super) fn direct_frame_fills_target(
+        self,
+        target: (u32, u32),
+        visible: (u32, u32),
+        surface_offset: Option<(u32, u32)>,
+    ) -> bool {
+        surface_offset == Some((0, 0))
+            && target == visible
+            && target.0 != 0
+            && target.1 != 0
+            && target.0.is_multiple_of(2)
+            && target.1.is_multiple_of(2)
+            && (self.x, self.y) == (0, 0)
+            && (self.width, self.height) == target
+    }
+
     /// Map window client coordinates into Android display coordinates.
     /// Returns `None` if the pointer lies in the letterbox/pillarbox margins.
     pub fn map_to_device(self, cx: i32, cy: i32, dev_w: u32, dev_h: u32) -> Option<(u32, u32)> {
@@ -391,6 +409,54 @@ pub fn percentile(samples: &VecDeque<u64>, p: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_nv12_identity_draw_replaces_the_target() {
+        for size in [(1280, 720), (1920, 1080), (720, 1280), (2, 2)] {
+            let vp = Viewport::fit(size.0, size.1, size.0, size.1);
+            assert!(vp.direct_frame_fills_target(size, size, Some((0, 0))));
+            assert!(!vp.direct_frame_fills_target(size, size, None));
+            for offset in [(2, 0), (0, 2), (2, 2)] {
+                assert!(!vp.direct_frame_fills_target(size, size, Some(offset)));
+            }
+        }
+    }
+
+    #[test]
+    fn vp_clear_tracks_scaling_borders_and_resize() {
+        let size = (1280, 720);
+        let origin = Some((0, 0));
+        let full = Viewport::fit(1280, 720, 1280, 720);
+        for target in [
+            (1920, 1080),
+            (640, 360),
+            (1282, 720),
+            (1280, 722),
+            (720, 1280),
+        ] {
+            let vp = Viewport::fit(target.0, target.1, size.0, size.1);
+            assert!(!vp.direct_frame_fills_target(target, size, origin));
+            assert!(!full.direct_frame_fills_target(target, target, origin));
+        }
+        for partial in [
+            Viewport { x: 1, ..full },
+            Viewport { y: 1, ..full },
+            Viewport {
+                width: 1279,
+                ..full
+            },
+            Viewport {
+                height: 719,
+                ..full
+            },
+        ] {
+            assert!(!partial.direct_frame_fills_target(size, size, origin));
+        }
+        for invalid in [(0, 0), (0, 720), (1280, 0), (1281, 720), (1280, 721)] {
+            let vp = Viewport::fit(invalid.0, invalid.1, invalid.0, invalid.1);
+            assert!(!vp.direct_frame_fills_target(invalid, invalid, origin));
+        }
+    }
 
     #[test]
     fn viewport_letterbox_and_pillarbox() {
