@@ -427,6 +427,12 @@ impl Options {
 fn is_transport(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
     error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        // Windows also maps ERROR_OPERATION_ABORTED from a local file to
+        // ConnectionAborted. SocketIo wraps a cancelled socket operation
+        // with the original error as its source. A bare 995 is ambiguous.
+        if cfg!(windows) && e.raw_os_error() == Some(995) {
+            return false;
+        }
         matches!(
             e.kind(),
             ErrorKind::ConnectionAborted
