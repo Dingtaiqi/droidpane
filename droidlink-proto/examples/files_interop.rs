@@ -207,6 +207,37 @@ fn controls() -> Result<()> {
     );
     Ok(())
 }
+fn media() -> Result<()> {
+    use droidlink_proto::{
+        audio,
+        controls::{Command, Reply},
+    };
+    jvm("media", |io| {
+        let mut stream = audio::Stream::start(io)?;
+        let mut data = vec![];
+        let expected = (0..960)
+            .flat_map(|i| ((-32768 + i * 61) as i16).to_le_bytes())
+            .collect::<Vec<_>>();
+        for pts in [1_000_000, 1_010_000, 1_020_000, 1_130_000] {
+            let h = stream.read(io, &mut data)?;
+            ensure!(
+                h.pts_us == pts && data == expected,
+                "PCM or timestamp mismatch"
+            );
+        }
+        Header::new(Kind::Bitrate, 17, 1).send(io, &2_000_000u32.to_be_bytes())?;
+        Header::receive(io, &mut data)?.expect(Kind::BitrateStatus, 17, 1)?;
+        ensure!(data == 2_000_000u32.to_be_bytes());
+        let off = Command::ScreenPower { on: false };
+        off.send(io, 17, 1)?;
+        ensure!(off.reply(io, 17, 1)? == Reply::InputRejected);
+        Ok(())
+    })?;
+    println!(
+        "PASS opcodes 31..36 stereo PCM, source PTS fallback, bitrate and lab power rejection"
+    );
+    Ok(())
+}
 fn protocol() -> Result<()> {
     jvm("wire", |io| {
         for (kind, n) in [
@@ -266,5 +297,6 @@ fn main() -> Result<()> {
     let dir = Work(path);
     protocol()?;
     controls()?;
+    media()?;
     files(&dir.0)
 }

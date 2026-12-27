@@ -1,5 +1,6 @@
 package link;
 
+import android.content.Context;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Looper;
@@ -9,6 +10,15 @@ import java.security.MessageDigest;
 import static link.Wire.*;
 
 public final class Agent {
+    static Context shellContext() throws Exception {
+        Class<?> activity=Class.forName("android.app.ActivityThread");
+        Object thread=activity.getMethod("systemMain").invoke(null);
+        Context system=(Context)activity.getMethod("getSystemContext").invoke(thread);
+        Context shell=system.createPackageContext("com.android.shell",0);
+        check(shell.getApplicationInfo().uid==android.os.Process.myUid(),"shell context unavailable");
+        return shell;
+    }
+
     static void serve(Wire w,LocalSocket channel) throws Exception {
         Frame r=w.read();
         for(int seq=0;;seq++){
@@ -28,6 +38,7 @@ public final class Agent {
                 channel.setSoTimeout(0);
                 new Input(r.display).runLive(w,r);
                 break;
+            case AUDIO: Playback.stream(w,r);break;
             case STREAM:
                 channel.setSoTimeout(0);
                 Capture.stream(w,r);break;
@@ -73,7 +84,11 @@ public final class Agent {
                     Throwable cause=e;
                     while(cause.getCause()!=null)cause=cause.getCause();
                     byte[] msg=cause.toString().getBytes(StandardCharsets.UTF_8);
-                    wire.send(ERROR,0,0,0,0,msg,Math.min(4096,msg.length));
+                    // Continuous streams normally end by the host closing its
+                    // own socket. A failed final error reply must not turn
+                    // that disconnect into an uncaught app_process crash.
+                    try {wire.send(ERROR,0,0,0,0,msg,Math.min(4096,msg.length));}
+                    catch(IOException peerClosed){/* Session resources close below. */}
                 }
             }
         }

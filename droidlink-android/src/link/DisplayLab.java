@@ -64,15 +64,6 @@ public final class DisplayLab {
         System.out.flush();
     }
 
-    private static Context shellContext() throws Exception {
-        Class<?> activity=Class.forName("android.app.ActivityThread");
-        Object thread=activity.getMethod("systemMain").invoke(null);
-        Context system=(Context)activity.getMethod("getSystemContext").invoke(thread);
-        Context shell=system.createPackageContext("com.android.shell",0);
-        check(shell.getApplicationInfo().uid==android.os.Process.myUid(),"shell context unavailable");
-        return shell;
-    }
-
     // app_process does not receive bindApplication. Some Android releases
     // require an initialized process-local shared memory object for window
     // rendering, even when attaching only to a private display. Use a new
@@ -111,7 +102,7 @@ public final class DisplayLab {
     }
 
     private void create() throws Exception {
-        Context shell=shellContext();
+        Context shell=Agent.shellContext();
         DisplayManager dm=shell.getSystemService(DisplayManager.class);
         step="create";
         sink=reader(width,height);
