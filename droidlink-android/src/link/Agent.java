@@ -28,7 +28,9 @@ public final class Agent {
                 channel.setSoTimeout(0);
                 new Input(r.display).runLive(w,r);
                 break;
-            case STREAM: Capture.stream(w,r);break;
+            case STREAM:
+                channel.setSoTimeout(0);
+                Capture.stream(w,r);break;
             case PUSH: case PULL: case GET_CLIP: case SET_CLIP: Data.run(w,r);break;
             default: throw new IOException("unknown request");
         }

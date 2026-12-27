@@ -19,23 +19,28 @@ final class Capture {
         c.reader=new Screens.Reader();
         c.screens=new Screens(request.display,width,height);
         c.video=new VideoOutput(w,request.display,seconds,SystemClock::elapsedRealtime,codec==1);
-        c.poll(w);
-        Screens.Mode initial=c.screens.source();
-        if(initial!=null && initial.codecBars())c.lab=initial;
-        while(c.video.running()){
-            Screens.Mode mode=c.screens.source();
-            if(mode==null){
-                SystemClock.sleep(250);
-                c.poll(w);
-                continue;
+        try(VideoCommands control=new VideoCommands(w,request.display,bps)){
+            c.commands=control;
+            control.start();
+            c.poll(w);
+            Screens.Mode initial=c.screens.source();
+            if(initial!=null && initial.codecBars())c.lab=initial;
+            while(c.video.running()){
+                Screens.Mode mode=c.screens.source();
+                if(mode==null){
+                    control.apply(null);
+                    SystemClock.sleep(250);
+                    c.poll(w);
+                    continue;
+                }
+                if(c.lab!=null){
+                    check(c.lab.sameSource(mode),"lab source changed");
+                    c.reader.requireCodecLab(request.display,c.lab.name);
+                    LabChannel.verify(c.lab.name,request.display);
+                } else check(!mode.codecBars(),"unexpected lab source");
+                int[] size=mode.encoded(width,height);
+                c.capture(w,request.display,size[0],size[1],fps,control.bitrate(),codec);
             }
-            if(c.lab!=null){
-                check(c.lab.sameSource(mode),"lab source changed");
-                c.reader.requireCodecLab(request.display,c.lab.name);
-                LabChannel.verify(c.lab.name,request.display);
-            } else check(!mode.codecBars(),"unexpected lab source");
-            int[] size=mode.encoded(width,height);
-            c.capture(w,request.display,size[0],size[1],fps,bps,codec);
         }
         c.video.end();
     }
@@ -44,6 +49,7 @@ final class Capture {
     private Screens.Reader reader;
     private Screens screens;
     private VideoOutput video;
+    private VideoCommands commands;
     private long lastPoll;
 
     private boolean poll(Wire w) throws Exception {
@@ -95,7 +101,13 @@ final class Capture {
             if(poll(w))return;
             video.configuration(screens.source(),width,height);
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+            VideoCommands.Encoder rates=requested->{
+                android.os.Bundle parameters=new android.os.Bundle();
+                parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,requested);
+                encoder.setParameters(parameters);
+            };
             while(video.running()){
+                commands.apply(rates);
                 if(SystemClock.elapsedRealtime()-lastPoll>=250 && poll(w)) return;
                 int idx=encoder.dequeueOutputBuffer(info,bars==null?50000:bars.draw());
                 long encodedUs=System.nanoTime()/1000;

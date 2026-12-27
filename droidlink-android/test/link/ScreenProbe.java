@@ -79,7 +79,38 @@ public class ScreenProbe {
         check(reader.source(33)==null,"lost display still readable");
     }
 
+    public static final class PanelBackend {
+        int requests,last=-1;
+        boolean granted;
+        public boolean requestDisplayPower(int id,int state){
+            check(id==0 && (state==0 || state==1),"invalid power target/state");
+            requests++;
+            last=state;
+            return granted;
+        }
+    }
+    private static void panel() throws Exception {
+        PanelBackend backend=new PanelBackend();
+        try(Screens.Panel panel=new Screens.Panel(backend)){
+            panel.set(true);
+            check(backend.requests==0,"unowned override reset");
+            try {panel.set(false);throw new AssertionError("accepted denied power request");}
+            catch(IOException denied){}
+            panel.close();
+            check(backend.requests==1,"reset despite previous denial");
+            backend.granted=true;
+            panel.set(false);
+            panel.set(false);
+            check(backend.requests==2 && backend.last==1,"power off");
+            panel.set(true);
+            check(backend.requests==3 && backend.last==0,"power policy reset");
+            panel.set(false);
+        }
+        check(backend.requests==5 && backend.last==0,"override stranded on disconnect");
+    }
     public static void main(String[] a) throws Exception{
+        panel();
+        System.out.println("display power override, rejection and disconnect restoration PASS");
         reflectedDisplay();
         System.out.println("reflected display ownership, privacy, exact name, fresh metadata and mirror filtering PASS");
         inputSource();

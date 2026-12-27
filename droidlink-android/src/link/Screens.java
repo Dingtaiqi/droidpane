@@ -46,6 +46,30 @@ final class Screens {
         }
     }
 
+    // Android's per-display power override leaves the device interactive.
+    // Reset to policy (UNKNOWN) instead of forcing wake/unlock. No power-key
+    // fallback on systems where the scoped request is unavailable or denied.
+    static final class Panel implements AutoCloseable {
+        private final Object manager;
+        private final Method power;
+        private boolean blanked;
+        Panel(Object service) throws ReflectiveOperationException {
+            manager=service;
+            power=manager.getClass().getMethod("requestDisplayPower",int.class,int.class);
+        }
+        synchronized void set(boolean on) throws Exception {
+            boolean blank=!on;
+            if(blanked==blank)return;
+            int state=on?android.view.Display.STATE_UNKNOWN:android.view.Display.STATE_OFF;
+            check(Boolean.TRUE.equals(power.invoke(manager,0,state)),"display power denied");
+            blanked=blank;
+        }
+        @Override public void close(){
+            try {set(true);}
+            catch(Exception denied){System.err.println("display power reset rejected");}
+        }
+    }
+
     // Retain the binder and reflected method, never a cached DisplayInfo.
     static final class Reader {
         private final Object manager;
@@ -55,6 +79,7 @@ final class Screens {
             manager=cls.getMethod("getInstance").invoke(null);
             info=cls.getMethod("getDisplayInfo",int.class);
         }
+        Panel panel() throws ReflectiveOperationException {return new Panel(manager);}
         Mode source(int id) throws ReflectiveOperationException {
             Object d=info.invoke(manager,id);
             if(d==null)return null;

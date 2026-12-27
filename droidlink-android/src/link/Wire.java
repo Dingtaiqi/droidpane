@@ -60,7 +60,7 @@ final class Wire {
         byte[] b=new byte[n];in.readFully(b);
         return new Frame(t,d,s,u,b);
     }
-    void send(int t,int flags,int d,int s,long u,byte[] b,int n) throws IOException {
+    synchronized void send(int t,int flags,int d,int s,long u,byte[] b,int n) throws IOException {
         check(n>=0 && n<=MAX,"oversize payload");
         out.writeInt(0x444c4e4b);out.writeByte(1);out.writeByte(t);out.writeShort(flags);
         out.writeInt(d);out.writeInt(s);out.writeLong(u);out.writeInt(n);

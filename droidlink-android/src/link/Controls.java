@@ -13,6 +13,7 @@ final class Controls {
         String copy(int display) throws Exception;
         void scroll(int display,int x,int y,int vertical,int horizontal) throws Exception;
         void cancel() throws Exception;
+        void screenPower(int display,boolean on) throws Exception;
     }
     private final Target target;
     private final int display;
@@ -50,8 +51,17 @@ final class Controls {
                 text=StandardCharsets.UTF_8.newDecoder().decode(data).toString();
                 check(!text.isEmpty() && text.indexOf(0)<0,"invalid text");
                 break;
+            case SCREEN_POWER:
+                code=data.get();
+                check(code==0 || code==1,"invalid screen power request");
+                break;
             case COPY: case CANCEL_TOUCH:break;
             default:throw new IOException("unknown control");
+        }
+        // Never map a request on another display onto the physical panel.
+        if(f.type==SCREEN_POWER && (lab || display!=0)){
+            reject(wire,f,2);
+            return;
         }
         // Lab windows only consume unmodified DPAD directions and wheel events.
         // Keep rejected requests synchronized without reaching Android services.
@@ -73,6 +83,7 @@ final class Controls {
                     check(reply.length<=CHUNK,"copy too large");
                     break;
                 case CANCEL_TOUCH: target.cancel();break;
+                case SCREEN_POWER: target.screenPower(display,code==1);break;
             }
         } catch(Exception failure) {
             // Do not include content or binder exception messages on the wire.

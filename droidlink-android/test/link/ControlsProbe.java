@@ -28,6 +28,23 @@ final class ControlsProbe implements Controls.Target {
         scrolls++;
     }
     public void cancel(){attempts++;cancels++;}
+    public void screenPower(int display,boolean on) throws IOException {
+        attempts++;
+        check(display==0 && !on,"power request redirected");
+    }
+
+    static void panelIsolation() throws Exception {
+        for(int id:new int[]{0,17})for(boolean lab:new boolean[]{true,false}){
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            Wire wire=new Wire(null,bytes);
+            ControlsProbe target=new ControlsProbe();
+            Controls controls=new Controls(target,id,lab);
+            controls.apply(wire,new Frame(SCREEN_POWER,id,1,0,new byte[]{0}));
+            boolean allowed=!lab && id==0;
+            check(bytes.toByteArray()[5]==(allowed?ACK:REJECTED) && target.attempts==(allowed?1:0),
+                    "panel isolation");
+        }
+    }
 
     static void run(Wire w) throws Exception {
         w.read().expect(LIVE_TOUCH,17,0);
@@ -82,6 +99,10 @@ final class ControlsProbe implements Controls.Target {
             check(!Controls.neutral(code,0x1000),"modified lab key");
         }
         labIsolation();
+        panelIsolation();
+        invalid(SCREEN_POWER,17,1,new byte[]{2});
+        invalid(SCREEN_POWER,17,1,new byte[]{-1});
+        System.out.println("JVM power command bounds and physical display isolation PASS");
         System.out.println("JVM isolated display controls, clipboard rejection and sequence recovery PASS");
         invalid(KEY,17,1,new byte[8]);
         invalid(KEY,17,1,ByteBuffer.allocate(8).putInt(66).putInt(4).array());
