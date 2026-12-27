@@ -34,6 +34,19 @@ foreach ($codec in "h264", "hevc") {
 
 这里的编号只标记两个独立窗口，基准不会连接 ADB。一次生成同一压缩夹具，两个解码器在初始化后同步起跑，随后独立处理。检查 `gpu_pool windows=2 devices=1 managers=1` 与 `multithread=true`。两个 `bench` 行都应包含 `direct=300 upload=0 bgra=0` 和 `color_ok=true`。各自的 `pane` 行报告从另一窗首次呈现到其关闭之间本窗呈现的帧数，含预热帧。`device_removed=false` 只在最后查询设备状态成功后输出。进程 CPU 百分比覆盖同进程所有线程，不能把两窗的 CPU 值相加。
 
+## NV12 后缓冲区覆盖
+
+`7bec759` 在每帧提交给视频处理器前检查表面来源、可见尺寸和当前视口。输入为不透明的 NV12 解码纹理、裁切偏移为零、宽高均为正偶数、输入与后缓冲区同尺寸且视口从原点覆盖整个目标时，视频处理器会写满目标。此时可省去一次全屏黑色清除。黑边、缩放、裁切偏移、上传和 BGRA 回退仍使用原清屏路径。Blt 失败时不会把不完整的画面提交给 Present。资格检查不跨帧缓存。
+
+以 `d99378d` 和 `7bec759` 的渲染实现做了单独的像素比较。两侧输入为相同的内存码流，在每次渲染前将目标预填为品红色，再于 Present 之前读取整幅 BGRA。对 H.264 与 HEVC 的 720p 和 1080p 分别测原生纹理和强制上传两条路径。每组比较 127 帧，依次切换全幅、上下黑边、左右黑边、半尺寸和恢复全幅。1,016 对输出的 SHA-256 逐帧一致。另核对 53,760,000 个黑边像素，RGB 三通道最大值为零。该试验带有专用回读，不能用于吞吐计时。
+
+离线重放几何判定可运行以下命令。第二条选中缩放、边缘和窗口尺寸切换的回归。
+
+```sh
+cargo test --workspace --offline --locked direct_nv12_identity_draw_replaces_the_target
+cargo test --workspace --offline --locked vp_clear_tracks_scaling_borders_and_resize
+```
+
 ## 设备与生命周期
 
 - 渲染器为共享的 D3D11 即时上下文开启多线程保护。解码器检查 `MF_SA_D3D11_AWARE`，将同一设备交给 `IMFDXGIDeviceManager`，在设置输入类型前发送 `MFT_MESSAGE_SET_D3D_MANAGER`。

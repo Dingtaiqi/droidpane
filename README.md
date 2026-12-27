@@ -202,6 +202,8 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 
 ## 原生窗口与性能复现
 
+全幅 NV12 直连帧会省去重复清屏，缩放和黑边场景继续清屏。不同显示器、窗口尺寸和 GPU 驱动的结果可能不同。请结合 `direct`、`upload`、`bgra` 和 `color_ok` 查看实际路径。[GPU 检查](GPU.md)列出双窗与逐像素复验方法，[断流回归](conformance/offline-reconnect/README.md)说明如何在不接触设备的情况下检查两个编码的重新连接。
+
 可直接使用 `droidpane-gui.exe`，或经 `droidlink.exe gui [options]` 启动。同一台机器使用相同帧数、尺寸和 VSync 设置比较。示例中的基准依赖 PATH 的 FFmpeg 在内存生成压缩流，播放手机画面走原生 MF 时无需 FFmpeg。
 
 ```powershell
