@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
 import static link.Wire.*;
 
 final class Capture {
-    static void stream(Wire w,Frame request) throws Exception {
+    static void stream(Wire w,Frame request,String expectedLab) throws Exception {
         ByteBuffer b=ByteBuffer.wrap(request.data);
         int width=b.getInt(),height=b.getInt(),fps=b.getInt(),bps=b.getInt(),
             seconds=b.getInt(),codec=b.getInt();
@@ -24,6 +24,7 @@ final class Capture {
             control.start();
             c.poll(w);
             Screens.Mode initial=c.screens.source();
+            Screens.pinLab(initial,expectedLab);
             if(initial!=null && initial.codecBars())c.lab=initial;
             while(c.video.running()){
                 Screens.Mode mode=c.screens.source();

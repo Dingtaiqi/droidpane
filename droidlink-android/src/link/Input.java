@@ -27,10 +27,11 @@ final class Input implements Controls.Target {
     private MotionEvent last;
     private Screens.Panel panel;
 
-    Input(int display) throws Exception {
+    Input(int display,String expectedLab) throws Exception {
         boundDisplay=display;
         reader=new Screens.Reader();
         initial=reader.source(display);
+        Screens.pinLab(initial,expectedLab);
         check(initial!=null,"input display unavailable");
         binding=new Binding();
         if(initial.codecBars()){

@@ -88,11 +88,12 @@ impl Deployment {
         d.adb.text(&["shell", "chmod", "400", &d.jar])?;
         Ok(d)
     }
-    fn launch(mut self) -> Result<Session> {
+    fn launch(mut self, lab: Option<&str>) -> Result<Session> {
         control::active()?;
         let token = random::<32>()?;
+        let suffix = lab.map_or_else(String::new, |name| format!(" --lab {name}"));
         let mut agent = self.adb.service(&format!(
-            "exec:CLASSPATH={} app_process / link.Agent {}",
+            "exec:CLASSPATH={} app_process / link.Agent {}{suffix}",
             self.jar, self.socket
         ))?;
         agent.write_all(&token)?;
@@ -195,9 +196,64 @@ pub struct Session {
 }
 impl Session {
     pub fn open(adb: &Adb, jar: Option<&str>) -> Result<Session> {
-        Deployment::create(adb.pinned()?, jar)?.launch()
+        Deployment::create(adb.pinned()?, jar)?.launch(None)
     }
 }
+/// Pin the unique fixture name once, before opening the first transport.
+/// Every subsequent app_process independently checks its own DisplayInfo
+/// before constructing either an input target or a capture surface.
+#[cfg(any(windows, test))]
+fn lab_socket(displays: &str, id: u32) -> Result<String> {
+    ensure!(id != 0, "lab display cannot be the primary screen");
+    let marker = format!("displayId {id},");
+    let mut found = None;
+    for line in displays.lines().filter(|l| l.contains(&marker)) {
+        let Some((_, tail)) = line.split_once("DroidPaneLab-dl-") else {
+            continue;
+        };
+        let Some((token, rest)) = tail.split_once("-codec") else {
+            continue;
+        };
+        if token.len() != 32
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || (!rest.is_empty() && !rest.starts_with(['"', ',', ' ']))
+        {
+            continue;
+        }
+        ensure!(
+            found.is_none_or(|prior| prior == token),
+            "ambiguous private display"
+        );
+        found = Some(token);
+    }
+    let token = found.ok_or_else(|| anyhow::anyhow!("expected a private DroidPane lab display"))?;
+    Ok(format!("dl-{token}"))
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct DisplayLink {
+    pub adb: Adb,
+    jar: Option<String>,
+    lab: Option<String>,
+}
+#[cfg(windows)]
+impl DisplayLink {
+    pub fn new(adb: Adb, jar: Option<String>, display: u32, is_lab: bool) -> Result<Self> {
+        let lab = if is_lab {
+            Some(lab_socket(&adb.displays()?, display)?)
+        } else {
+            None
+        };
+        Ok(Self { adb, jar, lab })
+    }
+    pub fn open(&self) -> Result<Session> {
+        Deployment::create(self.adb.pinned()?, self.jar.as_deref())?.launch(self.lab.as_deref())
+    }
+}
+
 /// Explicit one-shot probe. No ordinary session can request this over the wire.
 pub fn debug_root(adb: &Adb, jar: Option<&str>) -> Result<String> {
     // Resolve once before even the first baseline query. If the selected
@@ -322,6 +378,24 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let agent = TcpStream::connect(listener.local_addr()?)?;
         Ok((agent, listener.accept()?.0))
+    }
+
+    #[test]
+    fn private_display_requires_one_current_full_name() -> Result<()> {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "0123456789abcdef0123456789abcdee";
+        let line = |id, nonce| {
+            format!("DisplayInfo{{\"DroidPaneLab-dl-{nonce}-codec\", displayId {id}, ...}}")
+        };
+        let devices = format!("{}\n{}\n{}", line(0, b), line(9, a), line(19, b));
+        assert_eq!(lab_socket(&devices, 9)?, format!("dl-{a}"));
+        assert!(lab_socket(&devices, 0).is_err());
+        assert!(lab_socket(&devices, 99).is_err());
+        assert!(lab_socket(&line(9, "abcd"), 9).is_err());
+        assert!(lab_socket(&line(9, "0123456789abcdef0123456789abcde;"), 9).is_err());
+        assert!(lab_socket(&devices.replace("-codec", "-codec-extra"), 9).is_err());
+        assert!(lab_socket(&format!("{devices}\n{}", line(9, b)), 9).is_err());
+        Ok(())
     }
 
     #[test]

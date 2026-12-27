@@ -19,7 +19,7 @@ public final class Agent {
         return shell;
     }
 
-    static void serve(Wire w,LocalSocket channel) throws Exception {
+    static void serve(Wire w,LocalSocket channel,String expectedLab) throws Exception {
         Frame r=w.read();
         for(int seq=0;;seq++){
             r.expect(PING,0,seq);
@@ -29,19 +29,21 @@ public final class Agent {
             check(seq<5,"too many clock samples");
         }
         check(r.seq==0,"bad first sequence");
+        check(expectedLab==null || (r.display>0 && (r.type==STREAM || r.type==LIVE_TOUCH)),
+                "unexpected lab command");
         switch(r.type){
             case FILE_PUT: case FILE_GET:
                 // Prefix verification can legitimately be idle for a long time.
                 channel.setSoTimeout(0);FilesV2.run(w,r);break;
-            case TOUCH: new Input(r.display).run(w,r);break;
+            case TOUCH: new Input(r.display,null).run(w,r);break;
             case LIVE_TOUCH:
                 channel.setSoTimeout(0);
-                new Input(r.display).runLive(w,r);
+                new Input(r.display,expectedLab).runLive(w,r);
                 break;
             case AUDIO: Playback.stream(w,r);break;
             case STREAM:
                 channel.setSoTimeout(0);
-                Capture.stream(w,r);break;
+                Capture.stream(w,r,expectedLab);break;
             case PUSH: case PULL: case GET_CLIP: case SET_CLIP: Data.run(w,r);break;
             default: throw new IOException("unknown request");
         }
@@ -57,7 +59,8 @@ public final class Agent {
             DebugRoot.probe();return;
         }
         check(android.os.Process.myUid()==2000,"DroidPane requires the ADB shell UID");
-        check(args.length==1 && args[0].matches("dl-[0-9a-f]{32}"),"invalid socket name");
+        boolean lab=args.length==3 && "--lab".equals(args[1]) && args[2].matches("dl-[0-9a-f]{32}");
+        check((args.length==1 || lab) && args[0].matches("dl-[0-9a-f]{32}"),"invalid socket name");
         Runtime.getRuntime().addShutdownHook(new Thread(()->cleanup(args[0])));
         try {run(args);} finally {cleanup(args[0]);}
     }
@@ -79,7 +82,7 @@ public final class Agent {
                 byte[] token=new byte[32];wire.in.readFully(token);
                 check(MessageDigest.isEqual(token,secret),"bad session");
                 watchdog.interrupt();
-                try {serve(wire,socket);}
+                try {serve(wire,socket,args.length==3?Screens.codecName(args[2]):null);}
                 catch(Exception e){
                     Throwable cause=e;
                     while(cause.getCause()!=null)cause=cause.getCause();

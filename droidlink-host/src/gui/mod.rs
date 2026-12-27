@@ -53,6 +53,7 @@ mod win {
         native,
         window::{self, Window, pump_messages},
     };
+    use crate::session::DisplayLink;
     use crate::{
         adb::Adb,
         audio_link, control, data,
@@ -849,7 +850,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
 
     fn interaction(
         workers: &mut Workers,
-        pinned: Adb,
+        target: DisplayLink,
         opts: &GuiOpts,
         transfer: Transfer,
     ) -> mpsc::Receiver<Feedback> {
@@ -857,15 +858,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let (files_tx, files_rx) = mpsc::sync_channel::<Vec<PathBuf>>(4);
         let (notice, feedback) = mpsc::sync_channel(16);
         window::connect(queue.clone(), files_tx);
-        let jar = opts.jar.clone();
         let display = opts.display;
-        let adb = pinned.clone();
+        let pinned = target.adb.clone();
         let events = notice.clone();
         let verify = opts.lab_controls;
         workers.spawn(move |stop| {
             let mut attempt = 0u8;
             while !stop.load(Ordering::Acquire) && !control::cancelled() {
-                let res = Session::open(&adb, jar.as_deref()).and_then(|mut s| {
+                let res = target.open().and_then(|mut s| {
                     attempt = 0;
                     input::drive(&mut s.io, display, &queue, &stop, |f| {
                         if verify || !matches!(f, Feedback::Delivered(_)) {
@@ -985,8 +985,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
 
     fn stream(
         dec: &mut Decoder,
-        adb: &Adb,
-        jar: Option<&str>,
+        target: &DisplayLink,
         cfg: video::Config,
         stop: &AtomicBool,
         record: Option<Feed>,
@@ -995,7 +994,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut tries = 0u8;
         let mut retry_delay = 0u8;
         while !stop.load(Ordering::Acquire) && !control::cancelled() {
-            let res = Session::open(adb, jar).and_then(|mut session| {
+            let res = target.open().and_then(|mut session| {
                 let frames = dec.frames.clone();
                 video::stream_timed(
                     &mut session.io,
@@ -1080,16 +1079,16 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     }
     fn viewer(opts: &GuiOpts, gpu: &SharedDevice, group: &Group, index: usize) -> Result<()> {
         let live = matches!(opts.mode, Mode::Live);
-        let pinned = live.then(|| opts.adb.pinned()).transpose()?;
-        if opts.lab_bars {
-            let devices = pinned.as_ref().context("lab device")?.displays()?;
-            ensure!(
-                devices.lines().any(|line| line.contains("DroidPaneLab-dl-")
-                    && line.contains("-codec")
-                    && line.contains(&format!("displayId {},", opts.display))),
-                "expected a private DroidPane lab display"
-            );
-        }
+        let pinned = live
+            .then(|| {
+                DisplayLink::new(
+                    opts.adb.clone(),
+                    opts.jar.clone(),
+                    opts.display,
+                    opts.lab_bars,
+                )
+            })
+            .transpose()?;
         let win = Window::create(
             "DroidPane",
             opts.width,
@@ -1118,7 +1117,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         };
         let mut workers = Workers::new();
         let transfer = Transfer::default();
-        let events = if let Some(adb) = pinned {
+        let events = if let Some(target) = pinned {
             let cfg = video::Config {
                 display: opts.display,
                 width: opts.width,
@@ -1128,20 +1127,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 seconds: 0,
                 codec: u32::from(opts.codec == Codec::Hevc),
             };
-            let events = interaction(&mut workers, adb.clone(), opts, transfer.clone());
-            let jar = opts.jar.clone();
+            let events = interaction(&mut workers, target.clone(), opts, transfer.clone());
             let record = opts.media.feed.clone();
-            let adaptive = opts.adaptive.unwrap_or(jar.is_none());
+            let adaptive = opts.adaptive.unwrap_or(opts.jar.is_none());
             workers.spawn(move |stop| {
-                stream(
-                    &mut make_decoder(),
-                    &adb,
-                    jar.as_deref(),
-                    cfg,
-                    &stop,
-                    record,
-                    adaptive,
-                )
+                stream(&mut make_decoder(), &target, cfg, &stop, record, adaptive)
             });
             Some(events)
         } else if let Mode::Shm(name) = &opts.mode {

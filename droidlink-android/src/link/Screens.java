@@ -10,6 +10,10 @@ import static link.Wire.*;
 final class Screens {
     static final String LAB_PREFIX="DroidPaneLab-";
     static String codecName(String socket){return LAB_PREFIX+socket+"-codec";}
+    static void pinLab(Mode mode,String expected) throws java.io.IOException {
+        if(expected!=null)check(mode!=null && mode.codecBars() && expected.equals(mode.name),
+                "private lab identity changed or disappeared");
+    }
     static final class Mode {
         final int width,height,rotation;
         final String identity,name;
