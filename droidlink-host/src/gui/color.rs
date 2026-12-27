@@ -17,10 +17,13 @@ impl Default for ColorSpace {
 }
 
 impl ColorSpace {
-    pub fn for_size(width: u32, height: u32) -> Self {
+    /// Screen size is independent of colorimetry. Android requests BT.709
+    /// studio range on every generation. Keep that contract if an MFT omits
+    /// either attribute, while honoring explicit matrix and range metadata.
+    pub fn negotiated(matrix_709: Option<bool>, full: Option<bool>) -> Self {
         Self {
-            bt709: width >= 1280 || height >= 720,
-            full_range: false,
+            bt709: matrix_709.unwrap_or(true),
+            full_range: full.unwrap_or(false),
         }
     }
 }
@@ -144,8 +147,8 @@ mod tests {
 
     #[test]
     fn bt709_limited_primaries_and_endpoints() {
-        assert_eq!(ColorSpace::for_size(720, 1280), ColorSpace::default());
-        assert!(!ColorSpace::for_size(640, 480).bt709);
+        assert_eq!(ColorSpace::negotiated(None, None), ColorSpace::default());
+        assert!(ColorSpace::negotiated(None, Some(true)).bt709);
         for (codes, reference) in PATCHES {
             let actual = rgb(codes, ColorSpace::default());
             for (x, y) in actual.iter().zip(reference) {
@@ -155,7 +158,34 @@ mod tests {
     }
 
     #[test]
+    fn rotation_and_small_surfaces_preserve_droidpane_color() {
+        for (w, h) in [
+            (540, 960),
+            (960, 540),
+            (540, 960),
+            (432, 768),
+            (576, 1280),
+            (1280, 576),
+            (432, 240),
+        ] {
+            validate_size(w, h).unwrap();
+            let cs = ColorSpace::negotiated(
+                if w >= 1280 || h >= 720 {
+                    Some(true)
+                } else {
+                    None
+                },
+                None,
+            );
+            assert_eq!(cs, ColorSpace::default(), "{w}x{h}");
+            assert_eq!(rgb([63, 102, 240], cs), [255, 1, 0]);
+        }
+    }
+
+    #[test]
     fn explicit_matrix_and_nominal_range_are_independent() {
+        assert!(!ColorSpace::negotiated(Some(false), None).bt709);
+        assert!(ColorSpace::negotiated(None, Some(true)).full_range);
         for bt709 in [false, true] {
             let full = ColorSpace {
                 bt709,

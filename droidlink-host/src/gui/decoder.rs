@@ -22,17 +22,18 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown,
-    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
-    MFVideoTransferMatrix_BT709,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -332,6 +333,11 @@ impl MfDecoder {
             in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
             in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(60, 1))?;
             in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // Mirror the MediaCodec request before negotiating decoder output.
+            in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
             mft.SetInputType(0, &in_type, 0)
                 .context("MFT SetInputType failed")?;
         }
@@ -356,7 +362,7 @@ impl MfDecoder {
             provides_samples: false,
             out_buf_size: width * height * 3 / 2,
             codec,
-            color_space: ColorSpace::for_size(width, height),
+            color_space: ColorSpace::default(),
         };
         dec.configure_nv12_output()?;
         unsafe {
@@ -415,16 +421,20 @@ impl MfDecoder {
             .filter(|&s| s >= self.width)
             .unwrap_or(self.width);
         let bt709 = match unsafe { current.GetUINT32(&MF_MT_YUV_MATRIX) }.ok() {
-            Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => false,
-            Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => true,
-            _ => self.width >= 1280 || self.height >= 720,
+            Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => Some(false),
+            Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => Some(true),
+            _ => None,
         };
         let full_range = match unsafe { current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok() {
-            Some(v) if v == MFNominalRange_0_255.0 as u32 => true,
-            Some(v) if v == MFNominalRange_16_235.0 as u32 => false,
-            _ => false,
+            Some(v) if v == MFNominalRange_0_255.0 as u32 => Some(true),
+            Some(v) if v == MFNominalRange_16_235.0 as u32 => Some(false),
+            _ => None,
         };
-        self.color_space = ColorSpace { bt709, full_range };
+        self.color_space = ColorSpace::negotiated(bt709, full_range);
+        eprintln!(
+            "mf_color coded={}x{} matrix={bt709:?} full_range={full_range:?} effective_bt709={} effective_full={}",
+            self.width, self.height, self.color_space.bt709, self.color_space.full_range
+        );
         let info = unsafe { self.mft.GetOutputStreamInfo(0)? };
         self.provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
             || (self.device.is_some()
@@ -829,7 +839,7 @@ impl FfmpegDecoder {
                             data: buf,
                             pts_us: seq * 16_667,
                             decode_us: t0.elapsed().as_micros() as u64,
-                            color_space: ColorSpace::for_size(width, height),
+                            color_space: ColorSpace::default(),
                         };
                         seq += 1;
                         if tx.send(Ok(frame)).is_err() {
