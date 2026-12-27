@@ -173,6 +173,7 @@ impl Options {
                 self.jar.clone(),
                 audio_link::Status::default(),
                 move |pts, _, data| feed.audio(pts, data),
+                || {},
             ) {
                 Ok(worker) => Some(worker),
                 Err(e) => {

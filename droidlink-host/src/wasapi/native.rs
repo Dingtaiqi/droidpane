@@ -171,14 +171,17 @@ impl Output {
             s.underruns.load(Ordering::Relaxed)
         )
     }
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
+    pub fn stop(&self) {
         // SAFETY: worker and owner share the event until the worker exits.
         unsafe {
             let _ = SetEvent(HANDLE(self.state.stop.as_raw_handle()));
         }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.stop();
         if self
             .worker
             .take()
@@ -275,6 +278,7 @@ struct Endpoint {
     client: IAudioClient,
     fmt: Format,
     target: u32,
+    maximum: u32,
 }
 
 const EVENT_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST;
@@ -398,7 +402,11 @@ impl Endpoint {
             period = ((hns.clamp(1, 10_000_000) as u64 * u64::from(fmt.rate)).div_ceil(10_000_000))
                 as u32;
         }
-        let target = size.min(period.saturating_mul(2));
+        // One event plus a short scheduling guard avoids adding another
+        // whole 10 ms of latency on endpoints with a fixed default period.
+        // An observed empty device queue expands this to two events.
+        let maximum = size.min(period.saturating_mul(2));
+        let target = maximum.min(period + (fmt.rate * 3).div_ceil(1000));
         let sink: IAudioRenderClient = unsafe { client.GetService()? };
         let latency_100ns = unsafe { client.GetStreamLatency().unwrap_or(0) };
         println!(
@@ -413,12 +421,13 @@ impl Endpoint {
             client,
             fmt,
             target,
+            maximum,
         })
     }
     fn write(&self, frames: u32, data: Option<&[u8]>) -> Result<()> {
         let len = frames as usize * self.fmt.stride();
         ensure!(
-            frames > 0 && frames <= self.target && data.is_none_or(|d| d.len() == len),
+            frames > 0 && frames <= self.maximum && data.is_none_or(|d| d.len() == len),
             "invalid WASAPI write"
         );
         // SAFETY: GetBuffer guarantees the writable range for this request.
@@ -463,7 +472,9 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
     ];
     let endpoint = Endpoint::open(handles[1]).context("open Windows playback endpoint")?;
     let mut mixer = Mixer::new();
-    let mut scratch = vec![0; endpoint.target as usize * endpoint.fmt.stride()];
+    let mut scratch = vec![0; endpoint.maximum as usize * endpoint.fmt.stride()];
+    let mut target = endpoint.target;
+    let mut empty = 0u64;
     endpoint.write(endpoint.target, None)?;
     unsafe {
         endpoint.client.Start().context("start WASAPI playback")?;
@@ -487,13 +498,20 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
                 _ => return Err(std::io::Error::last_os_error().into()),
             }
             let padding = unsafe { endpoint.client.GetCurrentPadding()? };
-            let frames = endpoint.target.saturating_sub(padding);
+            if padding == 0 && mixer.running {
+                target = endpoint.maximum;
+                empty += 1;
+            }
+            let frames = target.saturating_sub(padding);
             if frames == 0 {
                 continue;
             }
+            let mut batch = 0;
             for packet in rx.try_iter().take(BUFFERED_PACKETS) {
                 mixer.push(packet);
+                batch += 1;
             }
+            mixer.batch(batch);
             let gain = if state.muted.load(Ordering::Relaxed) {
                 0.0
             } else {
@@ -522,7 +540,7 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
     let pending = rx.try_iter().take(BUFFERED_PACKETS).count() + mixer.queue.len();
     println!(
         concat!(
-            "audio_render backend=wasapi-event events={} packets={} played_frames={} underruns={} ",
+            "audio_render backend=wasapi-event events={} packets={} played_frames={} underruns={} engine_empty={} final_target_frames={} ",
             "missing_frames={} rebuffer_frames={} dropped_packets={} writer_overflow={} late_drop={} pending_packets={} ",
             "e2e_basis=capture_to_endpoint_padding e2e_samples={} e2e_mean_us={} e2e_p50_ms={} e2e_p95_ms={} e2e_p99_ms={} ",
             "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={}"
@@ -531,6 +549,8 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
         s.received,
         s.played,
         s.underruns,
+        empty,
+        target,
         s.missing,
         s.rebuffer,
         rejected + s.dropped,

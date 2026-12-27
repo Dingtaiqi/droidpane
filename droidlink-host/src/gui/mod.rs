@@ -433,6 +433,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             Err(e) => eprintln!("WASAPI unavailable: {e:#}; video and recording continue"),
         }
         let player = opts.media.speaker.clone();
+        let end = player.clone();
         let feed = opts.media.feed.clone();
         audio_link::Receiver::spawn(
             opts.adb.clone(),
@@ -444,6 +445,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 }
                 if let Some(feed) = &feed {
                     feed.audio(pts, pcm);
+                }
+            },
+            move || {
+                if let Some(player) = end {
+                    player.stop();
                 }
             },
         )
@@ -1347,14 +1353,13 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     )
                 };
                 if opts.audio {
-                    let status = opts.media.status.current();
-                    let note = match (&opts.media.speaker, status) {
-                        (None, _) => "WASAPI unavailable".to_owned(),
-                        (Some(_), None) => "Audio connecting".to_owned(),
-                        (Some(player), Some(s)) if s.starts_with("Audio connected") => {
-                            player.summary()
+                    let note = match (&opts.media.speaker, opts.media.status.current()) {
+                        (_, audio_link::State::Unavailable(reason)) => {
+                            format!("Audio unavailable · {reason}")
                         }
-                        (Some(_), Some(s)) => s,
+                        (_, audio_link::State::Connecting) => "Audio connecting".to_owned(),
+                        (None, _) => "WASAPI unavailable".to_owned(),
+                        (Some(player), audio_link::State::Ready) => player.summary(),
                     };
                     detail.push_str(" · ");
                     detail.push_str(&note);

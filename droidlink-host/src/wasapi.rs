@@ -169,6 +169,17 @@ impl Mixer {
         self.queue.push_back(packet);
     }
 
+    /// Many playback HALs deliver 20 ms or more as adjacent 10 ms reads.
+    /// A batch is not extra clock lead to spend. Keep enough jitter reserve
+    /// for the corresponding quiet interval, without adding delay for a
+    /// source that already tracks the endpoint's event clock.
+    fn batch(&mut self, packets: usize) {
+        if packets >= 2 {
+            let extra = 8_000 + (packets.saturating_sub(2).min(2) as i64) * 3_000;
+            self.reserve_us = self.reserve_us.max(extra);
+        }
+    }
+
     fn available(&self) -> f64 {
         self.queue.len() as f64 * f64::from(PACKET_FRAMES) - self.phase
     }
@@ -272,7 +283,7 @@ impl Mixer {
             self.discard();
         }
         let mut skew = self.skew(video, now, padding_us);
-        while self.queue.len() > 4 && (self.queue.len() > 5 || skew.is_some_and(|us| us < -65_000))
+        while self.queue.len() > 4 && (self.queue.len() > 7 || skew.is_some_and(|us| us < -85_000))
         {
             self.discard();
             skew = self.skew(video, now, padding_us);
@@ -281,7 +292,9 @@ impl Mixer {
         // supplies several packets in one burst together with USB jitter
         // needs additional headroom. Count recovery silence separately.
         if !self.running {
-            if self.queue.len() < 2 + usize::from(self.reserve_us > 0) {
+            if self.queue.len()
+                < 2 + usize::from(self.reserve_us > 0) + usize::from(self.reserve_us > 12000)
+            {
                 if self.stats.underruns > 0 {
                     self.stats.rebuffer += count as u64;
                 }
@@ -302,14 +315,20 @@ impl Mixer {
                 .saturating_sub(offset);
             self.stats.latency(delay);
         }
-        let step = f64::from(RATE) / f64::from(fmt.rate) * (1.0 + f64::from(self.ppm) / US);
+        // Rounding a fractional phase can leave a 1-2 frame deficit at a
+        // packet edge. Use the remaining drift budget for this event rather
+        // than throwing away the whole jitter reserve and rebuffering.
+        let nominal = f64::from(RATE) / f64::from(fmt.rate);
+        let adjusted = nominal * (1.0 + f64::from(self.ppm) / US);
+        let min_step = nominal * (1.0 - f64::from(MAX_PPM) / US);
+        let step = adjusted.min((self.available() / count.max(1) as f64).max(min_step));
         let mut played = 0;
         for dst in out.chunks_exact_mut(fmt.stride()) {
             if self.queue.is_empty() {
                 self.stats.underruns += 1;
                 self.stats.missing += (count - played) as u64;
                 self.running = false;
-                self.reserve_us = (self.reserve_us + 6000).min(12000);
+                self.reserve_us = (self.reserve_us + 6000).min(18000);
                 self.stable_us = 0;
                 self.ppm = 0;
                 break;
@@ -425,6 +444,18 @@ mod tests {
         }
     }
     #[test]
+    fn fractional_edge_absorbs_a_single_frame_deficit_within_budget() {
+        let mut m = Mixer::new();
+        let mut out = [0u8; 480 * 4];
+        m.push(block(1, None));
+        m.running = true;
+        m.phase = 1.3;
+        m.ppm = 1000;
+        assert_eq!(m.render(&mut out, STEREO, timing(Instant::now()), 1.0), 480);
+        assert_eq!(m.stats.underruns, 0);
+        assert_eq!(m.stats.missing, 0);
+    }
+    #[test]
     fn no_replay_after_pause_and_rebuffer_only_once() {
         let mut m = Mixer::new();
         let now = Instant::now();
@@ -526,6 +557,42 @@ mod tests {
             assert!(mixer.stats.max_ppm <= MAX_PPM as u32);
             assert!((20.0..1500.0).contains(&mixer.available()));
         }
+    }
+    #[test]
+    fn two_packet_hal_bursts_do_not_drain_the_jitter_reserve() {
+        let mut m = Mixer::new();
+        let mut out = [0u8; 480 * 4];
+        let start = Instant::now();
+        let mut packet = 0;
+        for tick in 0..2400u64 {
+            let now = start + Duration::from_millis(10 * tick + 30);
+            // Every 13th 20 ms capture burst arrives one event late.
+            let mut batch = 0;
+            while packet + u64::from((packet / 2) % 13 == 2) <= tick {
+                for _ in 0..2 {
+                    m.push(block(
+                        packet,
+                        Some(start + Duration::from_millis(packet * 10)),
+                    ));
+                    packet += 1;
+                    batch += 1;
+                }
+            }
+            m.batch(batch);
+            m.render(
+                &mut out,
+                STEREO,
+                Timing {
+                    now,
+                    padding_us: 3000,
+                    video: Some((2_000_000 + tick * 10_000 + 10_000, now)),
+                },
+                0.0,
+            );
+        }
+        assert_eq!(m.stats.underruns, 0);
+        assert_eq!(m.stats.dropped, 0);
+        assert!(m.stats.percentile(95) < 75);
     }
     #[test]
     fn fractional_interpolation_across_packet_boundary() {
