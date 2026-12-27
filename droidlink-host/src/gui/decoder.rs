@@ -6,20 +6,31 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
-    MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown,
+    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
+    MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -28,9 +39,6 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, Interface};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CLSID_MS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
-const MF_CATEGORY_VIDEO_DECODER: GUID = GUID::from_u128(0xd6c02d4b_6833_45b4_971a_05a4b04bab91);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
@@ -98,7 +106,38 @@ impl ColorSpace {
     }
 }
 
+/// One immediate context is shared by MFT and the UI. The renderer enables
+/// ID3D11Multithread protection before making the device available here.
+#[derive(Clone)]
+pub struct DecoderDevice {
+    pub device: ID3D11Device,
+    pub disabled: Arc<AtomicBool>,
+}
+impl DecoderDevice {
+    pub fn available(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+    }
+    pub fn disable(&self, reason: &anyhow::Error) {
+        if !self.disabled.swap(true, Ordering::AcqRel) {
+            eprintln!("dxgi-zero-copy disabled, using cpu-upload: {reason:#}");
+        }
+    }
+}
+
+/// The texture object alone does not pin a particular decoder array slice.
+/// The MFT thread retains the IMFSample while this lease is live. Only the
+/// D3D11 texture and a Send + Sync token travel through the frame mailbox.
+#[derive(Clone)]
+pub struct GpuSurface {
+    pub texture: ID3D11Texture2D,
+    pub subresource: u32,
+    pub left: u32,
+    pub top: u32,
+    _lease: Arc<()>,
+}
+
 pub struct DecodedFrame {
+    pub gpu: Option<GpuSurface>,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
@@ -110,7 +149,7 @@ pub struct DecodedFrame {
     pub color_space: ColorSpace,
 }
 
-pub trait VideoDecoder: Send {
+pub trait VideoDecoder {
     fn name(&self) -> &'static str;
     fn push_access_unit(&mut self, data: &[u8], pts_us: u64) -> Result<Vec<DecodedFrame>>;
     fn flush(&mut self) -> Result<Vec<DecodedFrame>> {
@@ -123,18 +162,37 @@ pub fn create_decoder(
     codec: Codec,
     width: u32,
     height: u32,
+    device: Option<DecoderDevice>,
 ) -> Result<Box<dyn VideoDecoder>> {
-    match choice {
-        DecoderChoice::Mf => Ok(Box::new(MfDecoder::new(codec, width, height)?)),
-        DecoderChoice::Ffmpeg => Ok(Box::new(FfmpegDecoder::new(codec, width, height)?)),
-        DecoderChoice::Auto => match MfDecoder::new(codec, width, height) {
-            Ok(mf) => Ok(Box::new(mf)),
-            Err(e) => {
-                eprintln!("MF decoder unavailable ({e:#}), falling back to ffmpeg");
-                Ok(Box::new(FfmpegDecoder::new(codec, width, height)?))
-            }
-        },
+    validate_size(width, height)?;
+    if choice == DecoderChoice::Ffmpeg {
+        return Ok(Box::new(FfmpegDecoder::new(codec, width, height)?));
     }
+    if let Some(device) = device.filter(DecoderDevice::available) {
+        match MfDecoder::new(codec, width, height, Some(device.clone())) {
+            Ok(mf) => return Ok(Box::new(mf)),
+            Err(e) => device.disable(&e),
+        }
+    }
+    match MfDecoder::new(codec, width, height, None) {
+        Ok(mf) => Ok(Box::new(mf)),
+        Err(e) if choice == DecoderChoice::Auto => {
+            eprintln!("MF decoder unavailable ({e:#}), falling back to ffmpeg");
+            Ok(Box::new(FfmpegDecoder::new(codec, width, height)?))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_size(w: u32, h: u32) -> Result<()> {
+    ensure!(
+        (2..=16384).contains(&w)
+            && (2..=16384).contains(&h)
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2),
+        "invalid NV12 dimensions {w}x{h}"
+    );
+    Ok(())
 }
 
 /// Convert tightly packed NV12 (`w*h` Y + `w*h/2` UV) to BGRA32 using the frame color space.
@@ -216,19 +274,21 @@ pub fn generate_demo_nv12(width: u32, height: u32, frame_idx: u64, buf: &mut Vec
     }
 }
 
-struct ComMfGuard {
+pub struct ComMfGuard {
     com_init: bool,
     mf_init: bool,
 }
 
 impl ComMfGuard {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup failed")?;
-        Ok(Self {
+        let mut guard = Self {
             com_init,
-            mf_init: true,
-        })
+            mf_init: false,
+        };
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup failed")?;
+        guard.mf_init = true;
+        Ok(guard)
     }
 }
 
@@ -245,10 +305,83 @@ impl Drop for ComMfGuard {
     }
 }
 
-/// Native Windows Media Foundation MFT decoder (zero external binaries).
-pub struct MfDecoder {
-    _guard: ComMfGuard,
+/// Coded surfaces may include macroblock padding (e.g. 1088 for 1080p).
+/// MF reports the display aperture independently of its buffer stride.
+#[derive(Clone, Copy)]
+struct Aperture {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+fn aperture(media: &IMFMediaType, w: u32, h: u32, expected: (u32, u32)) -> Aperture {
+    for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+        let mut bytes = [0u8; size_of::<MFVideoArea>()];
+        let mut len = 0;
+        if unsafe { media.GetBlob(&key, &mut bytes, Some(&mut len)) }.is_err()
+            || len as usize != bytes.len()
+        {
+            continue;
+        }
+        // MFVideoArea is a repr(C) structure of integer fields.
+        let area = unsafe { bytes.as_ptr().cast::<MFVideoArea>().read_unaligned() };
+        let (left, top) = (area.OffsetX.value as u32, area.OffsetY.value as u32);
+        let (width, height) = (area.Area.cx as u32, area.Area.cy as u32);
+        if left.saturating_add(width) <= w
+            && top.saturating_add(height) <= h
+            && left.is_multiple_of(2)
+            && top.is_multiple_of(2)
+            && validate_size(width, height).is_ok()
+        {
+            return Aperture {
+                left,
+                top,
+                width,
+                height,
+            };
+        }
+    }
+    let (ew, eh) = expected;
+    let (width, height) = if w >= ew && h >= eh && w - ew < 32 && h - eh < 32 {
+        expected
+    } else {
+        (w, h)
+    };
+    Aperture {
+        left: 0,
+        top: 0,
+        width,
+        height,
+    }
+}
+
+fn attach_manager(mft: &IMFTransform, device: &DecoderDevice) -> Result<IMFDXGIDeviceManager> {
+    unsafe {
+        let attrs = mft.GetAttributes()?;
+        ensure!(
+            attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
+            "MFT does not advertise MF_SA_D3D11_AWARE"
+        );
+        let mut token = 0;
+        let mut manager = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.context("no DXGI device manager")?;
+        manager.ResetDevice(&device.device, token)?;
+        mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+            .context("MFT_MESSAGE_SET_D3D_MANAGER rejected")?;
+        Ok(manager)
+    }
+}
+
+/// This type is intentionally !Send. Create and drive the MFT in one apartment.
+/// Release pinned output samples, transform and manager before MFShutdown.
+struct MfDecoder {
+    pinned: Vec<(Weak<()>, IMFSample)>,
     mft: IMFTransform,
+    _manager: Option<IMFDXGIDeviceManager>,
+    device: Option<DecoderDevice>,
+    requested: (u32, u32),
+    visible: Aperture,
     width: u32,
     height: u32,
     stride: u32,
@@ -256,14 +389,11 @@ pub struct MfDecoder {
     out_buf_size: u32,
     codec: Codec,
     color_space: ColorSpace,
+    _guard: ComMfGuard,
 }
 
-// SAFETY: MfDecoder owns its COM apartment initialization/MFT exclusively on the
-// single decoder thread that drives it.
-unsafe impl Send for MfDecoder {}
-
 impl MfDecoder {
-    pub fn new(codec: Codec, width: u32, height: u32) -> Result<Self> {
+    fn new(codec: Codec, width: u32, height: u32, device: Option<DecoderDevice>) -> Result<Self> {
         let guard = ComMfGuard::new()?;
         let subtype = match codec {
             Codec::H264 => MFVideoFormat_H264,
@@ -273,7 +403,10 @@ impl MfDecoder {
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
-
+        let manager = device
+            .as_ref()
+            .map(|d| attach_manager(&mft, d))
+            .transpose()?;
         let in_type = unsafe { MFCreateMediaType()? };
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -287,6 +420,16 @@ impl MfDecoder {
 
         let mut dec = Self {
             _guard: guard,
+            pinned: Vec::new(),
+            _manager: manager,
+            device,
+            requested: (width, height),
+            visible: Aperture {
+                left: 0,
+                top: 0,
+                width,
+                height,
+            },
             mft,
             width,
             height,
@@ -341,10 +484,12 @@ impl MfDecoder {
         if let Ok(packed) = unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE) } {
             let (w, h) = unpack_u32_pair(packed);
             if w > 0 && h > 0 {
+                validate_size(w, h)?;
                 self.width = w;
                 self.height = h;
             }
         }
+        self.visible = aperture(&current, self.width, self.height, self.requested);
         self.stride = unsafe { current.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
             .ok()
             .map(|s| (s as i32).unsigned_abs())
@@ -362,14 +507,90 @@ impl MfDecoder {
         };
         self.color_space = ColorSpace { bt709, full_range };
         let info = unsafe { self.mft.GetOutputStreamInfo(0)? };
-        self.provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-        let min_nv12 = self.stride * self.height * 3 / 2;
+        self.provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
+            || (self.device.is_some()
+                && info.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32 != 0);
+        let min_nv12 = self
+            .stride
+            .checked_mul(self.height + self.height / 2)
+            .context("invalid NV12 stride")?;
         self.out_buf_size = info.cbSize.max(min_nv12);
         Ok(())
     }
 
+    fn surface(&mut self, sample: &IMFSample, device: &DecoderDevice) -> Result<GpuSurface> {
+        // Never call ConvertToContiguousBuffer/Lock before querying the DXGI buffer.
+        let buffer = unsafe { sample.GetBufferByIndex(0)? };
+        let dxgi: IMFDXGIBuffer = buffer
+            .cast()
+            .context("MFT returned a system-memory sample")?;
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        }
+        ensure!(!raw.is_null(), "null decoder texture");
+        // GetResource hands the caller one reference.
+        let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+        let subresource = unsafe { dxgi.GetSubresourceIndex()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            texture.GetDesc(&mut desc);
+        }
+        let view = self.visible;
+        ensure!(
+            unsafe { texture.GetDevice()? } == device.device,
+            "decoder returned a different D3D11 device"
+        );
+        ensure!(
+            desc.Format == DXGI_FORMAT_NV12
+                && desc.MipLevels == 1
+                && subresource < desc.ArraySize
+                && desc.Width >= view.left + view.width
+                && desc.Height >= view.top + view.height,
+            "unsupported decoder surface {desc:?}, subresource {subresource}"
+        );
+        let lease = Arc::new(());
+        self.pinned.push((Arc::downgrade(&lease), sample.clone()));
+        Ok(GpuSurface {
+            texture,
+            subresource,
+            left: view.left,
+            top: view.top,
+            _lease: lease,
+        })
+    }
+
+    fn frame(&mut self, sample: &IMFSample, start: Instant) -> Result<DecodedFrame> {
+        let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(0).max(0) as u64;
+        let mut gpu = None;
+        if let Some(d) = self.device.clone().filter(DecoderDevice::available) {
+            match self.surface(sample, &d) {
+                Ok(surface) => gpu = Some(surface),
+                Err(e) => d.disable(&e),
+            }
+        }
+        let data = if gpu.is_some() {
+            Vec::new()
+        } else {
+            let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+            copy_nv12_from_buffer(&buffer, self.width, self.height, self.stride, self.visible)?
+        };
+        Ok(DecodedFrame {
+            width: self.visible.width,
+            height: self.visible.height,
+            stride: self.visible.width,
+            format: PixelFormat::Nv12,
+            gpu,
+            data,
+            pts_us: pts_100ns / 10,
+            decode_us: start.elapsed().as_micros() as u64,
+            color_space: self.color_space,
+        })
+    }
+
     fn drain_outputs(&mut self, start: Instant, out: &mut Vec<DecodedFrame>) -> Result<()> {
         loop {
+            self.pinned.retain(|(lease, _)| lease.strong_count() != 0);
             let sample = if self.provides_samples {
                 None
             } else {
@@ -392,22 +613,15 @@ impl MfDecoder {
             }
             match res {
                 Ok(()) => {
-                    if let Some(s) = returned_sample {
-                        let pts_100ns = unsafe { s.GetSampleTime() }.unwrap_or(0).max(0) as u64;
-                        let buf = unsafe { s.ConvertToContiguousBuffer()? };
-                        let frame_data =
-                            copy_nv12_from_buffer(&buf, self.width, self.height, self.stride)?;
-                        out.push(DecodedFrame {
-                            width: self.width,
-                            height: self.height,
-                            stride: self.width,
-                            format: PixelFormat::Nv12,
-                            data: frame_data,
-                            pts_us: pts_100ns / 10,
-                            decode_us: start.elapsed().as_micros() as u64,
-                            color_space: self.color_space,
-                        });
+                    if buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
+                        == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32
+                    {
+                        break;
                     }
+                    let Some(s) = returned_sample else {
+                        break;
+                    };
+                    out.push(self.frame(&s, start)?);
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -431,7 +645,8 @@ impl VideoDecoder for MfDecoder {
 
     fn push_access_unit(&mut self, data: &[u8], pts_us: u64) -> Result<Vec<DecodedFrame>> {
         let start = Instant::now();
-        let buf = unsafe { MFCreateMemoryBuffer(data.len() as u32)? };
+        self.pinned.retain(|(lease, _)| lease.strong_count() != 0);
+        let buf = unsafe { MFCreateMemoryBuffer(u32::try_from(data.len())?)? };
         unsafe {
             let mut ptr = std::ptr::null_mut();
             buf.Lock(&mut ptr, None, None)?;
@@ -442,7 +657,8 @@ impl VideoDecoder for MfDecoder {
         let sample = unsafe { MFCreateSample()? };
         unsafe {
             sample.AddBuffer(&buf)?;
-            sample.SetSampleTime((pts_us * 10) as i64)?;
+            sample.SetSampleTime(i64::try_from(pts_us).unwrap_or(i64::MAX).saturating_mul(10))?;
+            sample.SetSampleDuration(166_667)?;
         }
         let mut out = Vec::new();
         let mut submitted = false;
@@ -452,7 +668,7 @@ impl VideoDecoder for MfDecoder {
                     submitted = true;
                     break;
                 }
-                Err(e) if e.code().0 == 0xC00D_6D75u32 as i32 => {
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
                     self.drain_outputs(start, &mut out)?;
                 }
                 Err(e) => return Err(e.into()),
@@ -476,6 +692,17 @@ impl VideoDecoder for MfDecoder {
 }
 
 fn activate_decoder(codec: Codec, subtype: GUID) -> Result<IMFTransform> {
+    // Prefer synchronous Microsoft decoders. They support D3D11 acceleration
+    // through a device manager. Asynchronous MFTs require a separate event loop.
+    let clsid = match codec {
+        Codec::H264 => CLSID_MSH264DecoderMFT,
+        Codec::Hevc => CLSID_MSH265DecoderMFT,
+    };
+    if let Ok(mft) =
+        unsafe { CoCreateInstance::<_, IMFTransform>(&clsid, None, CLSCTX_INPROC_SERVER) }
+    {
+        return Ok(mft);
+    }
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
@@ -485,7 +712,7 @@ fn activate_decoder(codec: Codec, subtype: GUID) -> Result<IMFTransform> {
     let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     let enum_res = unsafe {
         MFTEnumEx(
-            MF_CATEGORY_VIDEO_DECODER,
+            MFT_CATEGORY_VIDEO_DECODER,
             flags,
             Some(&input),
             None,
@@ -493,27 +720,32 @@ fn activate_decoder(codec: Codec, subtype: GUID) -> Result<IMFTransform> {
             &mut count,
         )
     };
-    if enum_res.is_ok() && !activates.is_null() && count > 0 {
-        let mut activated = None;
-        let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
-        for act in slice.iter().flatten() {
-            if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                activated = Some(mft);
-                break;
+    if enum_res.is_ok() && !activates.is_null() {
+        // Each IMFActivate in the CoTaskMem array owns a COM reference.
+        let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+        let mut result = None;
+        for slot in slice {
+            if let Some(act) = slot.take()
+                && result.is_none()
+                && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
+            {
+                let asynchronous = unsafe {
+                    mft.GetAttributes()
+                        .and_then(|attrs| attrs.GetUINT32(&MF_TRANSFORM_ASYNC))
+                }
+                .unwrap_or(0);
+                if asynchronous == 0 {
+                    result = Some(mft);
+                }
             }
         }
         unsafe { CoTaskMemFree(Some(activates.cast())) };
-        if let Some(mft) = activated {
+        if let Some(mft) = result {
             return Ok(mft);
         }
     }
-    if codec == Codec::H264 {
-        let mft: IMFTransform =
-            unsafe { CoCreateInstance(&CLSID_MS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)? };
-        return Ok(mft);
-    }
     bail!(
-        "no Media Foundation decoder available for {}",
+        "no synchronous Media Foundation decoder available for {}",
         codec.as_str()
     )
 }
@@ -522,66 +754,69 @@ fn copy_nv12_from_buffer(
     buf: &IMFMediaBuffer,
     width: u32,
     height: u32,
-    fallback_stride: u32,
+    stride: u32,
+    visible: Aperture,
 ) -> Result<Vec<u8>> {
-    let w = width as usize;
-    let h = height as usize;
-    let uv_h = h / 2;
-    let mut out = vec![0u8; w * h + w * uv_h];
-
-    if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
-        let mut scanline = std::ptr::null_mut();
-        let mut pitch = 0i32;
-        if unsafe { buf2d.Lock2D(&mut scanline, &mut pitch) }.is_ok() {
-            let p = pitch.unsigned_abs() as usize;
-            let src = unsafe { std::slice::from_raw_parts(scanline, p * (h + uv_h)) };
-            copy_tight_nv12(src, w, h, p, &mut out);
+    let (w, h) = (width as usize, height as usize);
+    let rows = h + h / 2;
+    if let Ok(b) = buf.cast::<IMF2DBuffer>() {
+        // ContiguousCopyTo removes physical stride and hardware padding.
+        let len = unsafe { b.GetContiguousLength()? } as usize;
+        if len >= w * rows {
+            let mut bytes = vec![0u8; len];
             unsafe {
-                let _ = buf2d.Unlock2D();
+                b.ContiguousCopyTo(&mut bytes)?;
             }
-            return Ok(out);
+            if visible.left == 0
+                && visible.top == 0
+                && (visible.width, visible.height) == (width, height)
+            {
+                bytes.truncate(w * rows);
+                return Ok(bytes);
+            }
+            return crop_nv12(&bytes, w, h, visible);
         }
     }
-
     let mut ptr = std::ptr::null_mut();
-    let mut cur_len = 0u32;
-    unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len))? };
-    let stride = (fallback_stride as usize).max(w);
-    let need = stride * (h + uv_h);
-    let avail = cur_len as usize;
-    if avail >= need {
-        let src = unsafe { std::slice::from_raw_parts(ptr, avail) };
-        copy_tight_nv12(src, w, h, stride, &mut out);
-    } else if avail >= w * (h + uv_h) {
-        let src = unsafe { std::slice::from_raw_parts(ptr, avail) };
-        copy_tight_nv12(src, w, h, w, &mut out);
-    } else {
-        unsafe {
-            let _ = buf.Unlock();
-        }
-        bail!("MF NV12 buffer too small: {avail} < {}", w * (h + uv_h));
-    }
+    let mut len = 0;
     unsafe {
-        let _ = buf.Unlock();
+        buf.Lock(&mut ptr, None, Some(&mut len))?;
     }
-    Ok(out)
+    let result = if ptr.is_null() || len == 0 {
+        Err(anyhow::anyhow!("empty MF sample"))
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        let pitch = if bytes.len() >= stride as usize * rows {
+            stride as usize
+        } else {
+            w
+        };
+        crop_nv12(bytes, pitch, h, visible)
+    };
+    unsafe {
+        buf.Unlock()?;
+    }
+    result
 }
 
-fn copy_tight_nv12(src: &[u8], w: usize, h: usize, stride: usize, dst: &mut [u8]) {
-    let uv_h = h / 2;
-    if stride == w {
-        let total = w * (h + uv_h);
-        dst[..total].copy_from_slice(&src[..total]);
-        return;
+fn crop_nv12(src: &[u8], pitch: usize, coded_height: usize, v: Aperture) -> Result<Vec<u8>> {
+    let (w, h) = (v.width as usize, v.height as usize);
+    let (left, top) = (v.left as usize, v.top as usize);
+    ensure!(
+        src.len() >= pitch * (coded_height + coded_height / 2)
+            && pitch >= left + w
+            && coded_height >= top + h,
+        "short MF NV12 sample"
+    );
+    if pitch == w && coded_height == h {
+        return Ok(src[..w * (h + h / 2)].to_vec());
     }
-    for row in 0..h {
-        dst[row * w..(row + 1) * w].copy_from_slice(&src[row * stride..row * stride + w]);
+    let mut out = Vec::with_capacity(w * (h + h / 2));
+    for y in (top..top + h).chain(coded_height + top / 2..coded_height + (top + h) / 2) {
+        let offset = y * pitch + left;
+        out.extend_from_slice(&src[offset..offset + w]);
     }
-    let uv_src = &src[stride * h..];
-    let uv_dst = &mut dst[w * h..];
-    for row in 0..uv_h {
-        uv_dst[row * w..(row + 1) * w].copy_from_slice(&uv_src[row * stride..row * stride + w]);
-    }
+    Ok(out)
 }
 
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
@@ -611,8 +846,6 @@ impl FfmpegDecoder {
                 "error",
                 "-flags",
                 "low_delay",
-                "-fflags",
-                "nobuffer",
                 "-probesize",
                 "32",
                 "-analyzeduration",
@@ -646,6 +879,7 @@ impl FfmpegDecoder {
                 match stdout.read_exact(&mut buf) {
                     Ok(()) => {
                         let frame = DecodedFrame {
+                            gpu: None,
                             width,
                             height,
                             stride: width,

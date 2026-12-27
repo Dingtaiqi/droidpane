@@ -1,9 +1,18 @@
 //! Direct3D 11 flip-model hardware renderer with a single-pass GPU NV12 -> BGRA
 //! VideoProcessor path and automatic BGRA fallback for adapters without video support.
-use super::decoder::{ColorSpace, DecodedFrame, PixelFormat, nv12_to_bgra};
+#[path = "capture.rs"]
+mod capture;
+use super::decoder::{
+    self, ColorSpace, ComMfGuard, DecodedFrame, DecoderDevice, GpuSurface, PixelFormat,
+    nv12_to_bgra,
+};
 use super::layout::Viewport;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use capture::{Snapshot, Source};
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -11,18 +20,19 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11RenderTargetView,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -44,9 +54,7 @@ struct VideoPath {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    staging_nv12: ID3D11Texture2D,
-    gpu_nv12: ID3D11Texture2D,
-    input_view: ID3D11VideoProcessorInputView,
+    upload: Option<Upload>,
     output_view: Option<ID3D11VideoProcessorOutputView>,
     src_w: u32,
     src_h: u32,
@@ -55,8 +63,14 @@ struct VideoPath {
     last_color_space: Option<ColorSpace>,
 }
 
+struct Upload {
+    staging_nv12: ID3D11Texture2D,
+    gpu_nv12: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
+}
+
 struct BgraPath {
-    staging_bgra: ID3D11Texture2D,
+    staging_bgra: Option<ID3D11Texture2D>,
     scratch: Vec<u8>,
     src_w: u32,
     src_h: u32,
@@ -76,10 +90,17 @@ pub struct D3D11Renderer {
     allow_tearing: bool,
     driver_label: &'static str,
     last_viewport: Viewport,
+    device_for_decoder: Option<DecoderDevice>,
+    path: &'static str,
+    last: Option<Snapshot>,
+    in_flight: VecDeque<(ID3D11Query, GpuSurface)>,
+    free_queries: Vec<ID3D11Query>,
+    _mf: ComMfGuard,
 }
 
 impl D3D11Renderer {
     pub fn new(hwnd: HWND, client_w: u32, client_h: u32, vsync: bool) -> Result<Self> {
+        let mf = ComMfGuard::new()?;
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -140,6 +161,24 @@ impl D3D11Renderer {
 
         let device = device.context("missing ID3D11Device")?;
         let context = context.context("missing ID3D11DeviceContext")?;
+        let mut device_for_decoder = None;
+        if driver_label == "d3d11-hw"
+            && device.cast::<ID3D11VideoDevice>().is_ok()
+            && context.cast::<ID3D11VideoContext>().is_ok()
+            && let Ok(mt) = context
+                .cast::<ID3D11Multithread>()
+                .or_else(|_| device.cast())
+        {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            if unsafe { mt.GetMultithreadProtected() }.as_bool() {
+                device_for_decoder = Some(DecoderDevice {
+                    device: device.clone(),
+                    disabled: Arc::new(AtomicBool::new(false)),
+                });
+            }
+        }
         let dxgi_dev: IDXGIDevice = device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter()? };
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
@@ -195,6 +234,12 @@ impl D3D11Renderer {
         };
 
         let mut renderer = Self {
+            device_for_decoder,
+            path: "pending",
+            last: None,
+            in_flight: VecDeque::new(),
+            free_queries: Vec::new(),
+            _mf: mf,
             device,
             context,
             swapchain,
@@ -213,11 +258,31 @@ impl D3D11Renderer {
         Ok(renderer)
     }
 
+    pub fn decoder_device(&self, enabled: bool) -> Option<DecoderDevice> {
+        self.device_for_decoder
+            .clone()
+            .filter(|d| enabled && d.available())
+    }
+    pub fn path(&self) -> &'static str {
+        self.path
+    }
+    pub fn save_png(&self, path: &Path) -> Result<()> {
+        let last = self
+            .last
+            .as_ref()
+            .context("no displayed frame to capture")?;
+        last.save(
+            path,
+            &self.context,
+            self.bgra.as_ref().map_or(&[], |b| b.scratch.as_slice()),
+        )
+    }
     pub fn label(&self) -> &'static str {
-        if self.video.is_some() {
-            "d3d11-vp"
-        } else {
-            self.driver_label
+        match self.path {
+            "dxgi-zero-copy" => "d3d11-vp/dxgi-zero-copy",
+            "cpu-upload" => "d3d11-vp/cpu-upload",
+            "cpu-bgra" => "d3d11/cpu-bgra",
+            _ => self.driver_label,
         }
     }
 
@@ -241,8 +306,12 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.rtv = None;
-        if let Some(vp) = self.video.as_mut() {
-            vp.output_view = None;
+        self.video = None;
+        if let Some(bp) = self.bgra.as_mut() {
+            bp.staging_bgra = None;
+        }
+        unsafe {
+            self.context.Flush();
         }
         let mut sc_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
         if self.allow_tearing {
@@ -265,9 +334,85 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Collect only completed BLTs. The query writes TRUE only after the GPU
+    /// has finished reading this array slice. Keep at most three pending BLTs
+    /// to avoid exhausting the transform's sample pool on a busy GPU.
+    fn retire(&mut self, all: bool) -> Result<()> {
+        let start = Instant::now();
+        while let Some((query, _)) = self.in_flight.front() {
+            let must_wait = all || self.in_flight.len() >= 3;
+            let mut done = BOOL(0);
+            let flags = if must_wait {
+                0
+            } else {
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32
+            };
+            unsafe {
+                self.context.GetData(
+                    query,
+                    Some((&mut done as *mut BOOL).cast()),
+                    size_of::<BOOL>() as u32,
+                    flags,
+                )?;
+            }
+            if done.as_bool() {
+                let (query, _) = self.in_flight.pop_front().unwrap();
+                self.free_queries.push(query);
+            } else if !must_wait {
+                break;
+            } else {
+                ensure!(
+                    start.elapsed().as_millis() < 2000,
+                    "decoder surface retirement timed out"
+                );
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+
+    fn completion_query(&mut self) -> Result<ID3D11Query> {
+        if let Some(query) = self.free_queries.pop() {
+            return Ok(query);
+        }
+        let mut query = None;
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        unsafe {
+            self.device.CreateQuery(&desc, Some(&mut query))?;
+        }
+        query.context("missing D3D11 event query")
+    }
+
     pub fn present_frame(&mut self, frame: &DecodedFrame) -> Result<u64> {
-        let t0 = Instant::now();
-        if !self.waitable.is_invalid() && !self.waitable.0.is_null() {
+        let start = Instant::now();
+        self.render(frame)?;
+        self.present()?;
+        Ok(start.elapsed().as_micros() as u64)
+    }
+
+    /// A bench-only read of the *rendered* BGRA output before flip-discard.
+    pub fn probe_frame(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+        self.render(frame)?;
+        let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
+        let vp = self.last_viewport;
+        let pixels = capture::read_pixels(
+            &self.context,
+            &back,
+            0,
+            vp.x as u32,
+            vp.y as u32,
+            vp.width,
+            vp.height,
+        )?;
+        self.present()?;
+        Ok(pixels)
+    }
+
+    fn render(&mut self, frame: &DecodedFrame) -> Result<()> {
+        if !self.waitable.is_invalid() {
             unsafe {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(
                     self.waitable.0 as _,
@@ -275,28 +420,95 @@ impl D3D11Renderer {
                 );
             }
         }
+        self.retire(false)?;
         self.last_viewport = Viewport::fit(self.client_w, self.client_h, frame.width, frame.height);
-
-        let used_vp = if frame.format == PixelFormat::Nv12
-            && frame.width.is_multiple_of(2)
-            && frame.height.is_multiple_of(2)
-        {
-            match self.try_render_nv12_vp(frame) {
-                Ok(true) => true,
-                Ok(false) => false,
-                Err(_) => {
-                    self.video = None;
-                    false
+        let (width, height, color) = (frame.width, frame.height, frame.color_space);
+        let readback;
+        let mut bytes = frame.data.as_slice();
+        if let Some(gpu) = frame.gpu.as_ref() {
+            if let Some(device) = self.decoder_device(true) {
+                let direct = self.completion_query().and_then(|q| {
+                    self.render_nv12_vp(frame, Some(gpu), &[])?;
+                    unsafe {
+                        self.context.End(&q);
+                    }
+                    self.in_flight.push_back((q, gpu.clone()));
+                    Ok(())
+                });
+                match direct {
+                    Ok(()) => {
+                        self.last = Some(Snapshot {
+                            source: Source::Decoder(gpu.clone()),
+                            width,
+                            height,
+                            color,
+                        });
+                        self.path = "dxgi-zero-copy";
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        device.disable(&e);
+                        self.video = None;
+                    }
                 }
             }
-        } else {
-            false
-        };
-
-        if !used_vp {
-            self.render_bgra_fallback(frame)?;
+            // Only frames already published before the worker sees the disable
+            // flag take this path. Subsequent frames arrive in system memory.
+            readback = capture::read_surface(&self.context, gpu, width, height)?;
+            bytes = &readback;
         }
 
+        ensure!(
+            frame.stride >= width
+                && bytes.len()
+                    >= frame.stride as usize
+                        * height as usize
+                        * (if frame.format == PixelFormat::Nv12 {
+                            3
+                        } else {
+                            8
+                        })
+                        / 2,
+            "short frame"
+        );
+        if frame.format == PixelFormat::Nv12 && width.is_multiple_of(2) && height.is_multiple_of(2)
+        {
+            match self.render_nv12_vp(frame, None, bytes) {
+                Ok(()) => {
+                    let upload = self
+                        .video
+                        .as_ref()
+                        .and_then(|vp| vp.upload.as_ref())
+                        .context("missing upload texture")?;
+                    self.last = Some(Snapshot {
+                        source: Source::Uploaded(upload.gpu_nv12.clone()),
+                        width,
+                        height,
+                        color,
+                    });
+                    self.path = "cpu-upload";
+                    return Ok(());
+                }
+                Err(e) => {
+                    if self.path != "cpu-bgra" {
+                        eprintln!("D3D11 video processor unavailable ({e:#}), using CPU BGRA");
+                    }
+                    self.video = None;
+                }
+            }
+        }
+        self.render_bgra_fallback(frame, bytes)?;
+        self.last = Some(Snapshot {
+            source: Source::Bgra,
+            width,
+            height,
+            color,
+        });
+        self.path = "cpu-bgra";
+        Ok(())
+    }
+
+    fn present(&self) -> Result<()> {
         let present_flags = if !self.vsync && self.allow_tearing {
             DXGI_PRESENT_ALLOW_TEARING
         } else {
@@ -306,10 +518,15 @@ impl D3D11Renderer {
         unsafe {
             self.swapchain.Present(sync, present_flags).ok()?;
         }
-        Ok(t0.elapsed().as_micros() as u64)
+        Ok(())
     }
 
-    fn try_render_nv12_vp(&mut self, frame: &DecodedFrame) -> Result<bool> {
+    fn render_nv12_vp(
+        &mut self,
+        frame: &DecodedFrame,
+        gpu: Option<&GpuSurface>,
+        bytes: &[u8],
+    ) -> Result<()> {
         let need_rebuild = match &self.video {
             Some(vp) => {
                 vp.src_w != frame.width
@@ -320,11 +537,9 @@ impl D3D11Renderer {
             None => true,
         };
         if need_rebuild {
-            self.video = self.create_video_path(frame.width, frame.height).ok();
+            self.video = Some(self.create_video_path(frame.width, frame.height)?);
         }
-        let Some(vp) = self.video.as_mut() else {
-            return Ok(false);
-        };
+        let vp = self.video.as_mut().context("missing video path")?;
         if vp.output_view.is_none() {
             let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -346,34 +561,50 @@ impl D3D11Renderer {
         }
         let output_view = vp.output_view.clone().context("missing VPOV")?;
 
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context
-                .Map(&vp.staging_nv12, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
-        }
-        let dst_pitch = mapped.RowPitch as usize;
-        let src_stride = frame.stride as usize;
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        let uv_h = h / 2;
-        let dst_slice = unsafe {
-            std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), dst_pitch * (h + uv_h))
-        };
-        for row in 0..h {
-            dst_slice[row * dst_pitch..row * dst_pitch + w]
-                .copy_from_slice(&frame.data[row * src_stride..row * src_stride + w]);
-        }
-        let src_uv = &frame.data[src_stride * h..];
-        let dst_uv = &mut dst_slice[dst_pitch * h..];
-        for row in 0..uv_h {
-            dst_uv[row * dst_pitch..row * dst_pitch + w]
-                .copy_from_slice(&src_uv[row * src_stride..row * src_stride + w]);
-        }
-        unsafe {
-            self.context.Unmap(&vp.staging_nv12, 0);
-            self.context.CopyResource(&vp.gpu_nv12, &vp.staging_nv12);
-        }
+        let input_view = if let Some(gpu) = gpu {
+            // MipLevels == 1 was verified when acquiring the decoder texture.
+            Self::input_view(vp, &gpu.texture, gpu.subresource)?
+        } else {
+            if vp.upload.is_none() {
+                vp.upload = Some(Self::create_upload(&self.device, vp)?);
+            }
+            let upload = vp.upload.as_ref().context("missing CPU upload")?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context.Map(
+                    &upload.staging_nv12,
+                    0,
+                    D3D11_MAP_WRITE,
+                    0,
+                    Some(&mut mapped),
+                )?;
+            }
+            let dst_pitch = mapped.RowPitch as usize;
+            let src_stride = frame.stride as usize;
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            let uv_h = h / 2;
+            let dst_slice = unsafe {
+                std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), dst_pitch * (h + uv_h))
+            };
+            for row in 0..h {
+                dst_slice[row * dst_pitch..row * dst_pitch + w]
+                    .copy_from_slice(&bytes[row * src_stride..row * src_stride + w]);
+            }
+            let src_uv = &bytes[src_stride * h..];
+            let dst_uv = &mut dst_slice[dst_pitch * h..];
+            for row in 0..uv_h {
+                dst_uv[row * dst_pitch..row * dst_pitch + w]
+                    .copy_from_slice(&src_uv[row * src_stride..row * src_stride + w]);
+            }
+            unsafe {
+                self.context.Unmap(&upload.staging_nv12, 0);
+                self.context
+                    .CopyResource(&upload.gpu_nv12, &upload.staging_nv12);
+            }
 
+            upload.input_view.clone()
+        };
         if let Some(rtv) = &self.rtv {
             unsafe {
                 self.context
@@ -381,11 +612,12 @@ impl D3D11Renderer {
             }
         }
 
+        let (left, top) = gpu.map_or((0, 0), |g| (g.left as i32, g.top as i32));
         let src_rect = RECT {
-            left: 0,
-            top: 0,
-            right: frame.width as i32,
-            bottom: frame.height as i32,
+            left,
+            top,
+            right: left + frame.width as i32,
+            bottom: top + frame.height as i32,
         };
         let dst_rect = RECT {
             left: self.last_viewport.x,
@@ -459,7 +691,7 @@ impl D3D11Renderer {
 
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(Some(vp.input_view.clone())),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
             ..Default::default()
         };
         let res = unsafe {
@@ -474,7 +706,7 @@ impl D3D11Renderer {
             ManuallyDrop::drop(&mut stream.pInputSurface);
         }
         res?;
-        Ok(true)
+        Ok(())
     }
 
     fn create_video_path(&self, width: u32, height: u32) -> Result<VideoPath> {
@@ -499,6 +731,22 @@ impl D3D11Renderer {
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&desc)? };
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0)? };
 
+        Ok(VideoPath {
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            upload: None,
+            output_view: None,
+            src_w: width,
+            src_h: height,
+            dst_w: self.client_w,
+            dst_h: self.client_h,
+            last_color_space: None,
+        })
+    }
+    fn create_upload(device: &ID3D11Device, vp: &VideoPath) -> Result<Upload> {
+        let (width, height) = (vp.src_w, vp.src_h);
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -516,8 +764,7 @@ impl D3D11Renderer {
         };
         let mut staging_nv12 = None;
         unsafe {
-            self.device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging_nv12))?;
+            device.CreateTexture2D(&staging_desc, None, Some(&mut staging_nv12))?;
         }
         let staging_nv12 = staging_nv12.context("staging NV12 failed")?;
 
@@ -529,58 +776,57 @@ impl D3D11Renderer {
         };
         let mut gpu_nv12 = None;
         unsafe {
-            self.device
-                .CreateTexture2D(&gpu_desc, None, Some(&mut gpu_nv12))?;
+            device.CreateTexture2D(&gpu_desc, None, Some(&mut gpu_nv12))?;
         }
         let gpu_nv12 = gpu_nv12.context("gpu NV12 failed")?;
 
+        let input_view = Self::input_view(vp, &gpu_nv12, 0)?;
+        Ok(Upload {
+            staging_nv12,
+            gpu_nv12,
+            input_view,
+        })
+    }
+
+    fn input_view(
+        vp: &VideoPath,
+        texture: &ID3D11Texture2D,
+        slice: u32,
+    ) -> Result<ID3D11VideoProcessorInputView> {
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPIV {
                     MipSlice: 0,
-                    ArraySlice: 0,
+                    ArraySlice: slice,
                 },
             },
         };
         let mut input_view = None;
         unsafe {
-            video_device.CreateVideoProcessorInputView(
-                &gpu_nv12,
-                &enumerator,
+            vp.video_device.CreateVideoProcessorInputView(
+                texture,
+                &vp.enumerator,
                 &in_desc,
                 Some(&mut input_view),
             )?;
         }
-        let input_view = input_view.context("VPIV failed")?;
-
-        Ok(VideoPath {
-            video_device,
-            video_context,
-            enumerator,
-            processor,
-            staging_nv12,
-            gpu_nv12,
-            input_view,
-            output_view: None,
-            src_w: width,
-            src_h: height,
-            dst_w: self.client_w,
-            dst_h: self.client_h,
-            last_color_space: None,
-        })
+        input_view.context("missing VP input view")
     }
 
-    fn render_bgra_fallback(&mut self, frame: &DecodedFrame) -> Result<()> {
-        let need_rebuild = match &self.bgra {
-            Some(b) => b.src_w != frame.width || b.src_h != frame.height,
-            None => true,
-        };
-        if need_rebuild {
+    fn render_bgra_fallback(&mut self, frame: &DecodedFrame, bytes: &[u8]) -> Result<()> {
+        let bp = self.bgra.get_or_insert_with(|| BgraPath {
+            staging_bgra: None,
+            scratch: Vec::new(),
+            src_w: 0,
+            src_h: 0,
+        });
+        let vp = self.last_viewport;
+        if bp.staging_bgra.is_none() || bp.src_w != vp.width || bp.src_h != vp.height {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: frame.width,
-                Height: frame.height,
+                Width: vp.width,
+                Height: vp.height,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -597,73 +843,88 @@ impl D3D11Renderer {
             unsafe {
                 self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
             }
-            self.bgra = Some(BgraPath {
-                staging_bgra: tex.context("staging BGRA failed")?,
-                scratch: Vec::new(),
-                src_w: frame.width,
-                src_h: frame.height,
-            });
+            bp.staging_bgra = tex;
+            bp.src_w = vp.width;
+            bp.src_h = vp.height;
         }
-        let bp = self.bgra.as_mut().unwrap();
-        let src_bytes = match frame.format {
-            PixelFormat::Bgra => &frame.data,
-            PixelFormat::Nv12 => {
-                nv12_to_bgra(
-                    &frame.data,
-                    frame.width,
-                    frame.height,
-                    frame.stride,
-                    frame.color_space,
-                    &mut bp.scratch,
-                );
-                &bp.scratch
+        match frame.format {
+            PixelFormat::Nv12 => nv12_to_bgra(
+                bytes,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.color_space,
+                &mut bp.scratch,
+            ),
+            PixelFormat::Bgra => {
+                bp.scratch.clear();
+                for line in bytes
+                    .chunks_exact(frame.stride as usize * 4)
+                    .take(frame.height as usize)
+                {
+                    bp.scratch
+                        .extend_from_slice(&line[..frame.width as usize * 4]);
+                }
             }
-        };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        }
+        let staging = bp
+            .staging_bgra
+            .as_ref()
+            .context("missing BGRA staging texture")?;
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             self.context
-                .Map(&bp.staging_bgra, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
+                .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut map))?;
         }
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        let pitch = mapped.RowPitch as usize;
-        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), pitch * h) };
-        for row in 0..h {
-            dst[row * pitch..row * pitch + w * 4]
-                .copy_from_slice(&src_bytes[row * w * 4..(row + 1) * w * 4]);
+        let (w, h) = (vp.width as usize, vp.height as usize);
+        let (sw, sh) = (frame.width as usize, frame.height as usize);
+        for y in 0..h {
+            let row = y * sh / h * sw * 4;
+            let src = &bp.scratch[row..row + sw * 4];
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    map.pData.cast::<u8>().add(y * map.RowPitch as usize),
+                    w * 4,
+                )
+            };
+            if sw == w {
+                dst.copy_from_slice(src);
+            } else {
+                for (x, p) in dst.chunks_exact_mut(4).enumerate() {
+                    let off = x * sw / w * 4;
+                    p.copy_from_slice(&src[off..off + 4]);
+                }
+            }
         }
         unsafe {
-            self.context.Unmap(&bp.staging_bgra, 0);
-        }
-        if let Some(rtv) = &self.rtv {
-            unsafe {
+            self.context.Unmap(staging, 0);
+            if let Some(rtv) = &self.rtv {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-        }
-        let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
-        let copy_w = frame.width.min(self.client_w);
-        let copy_h = frame.height.min(self.client_h);
-        let src_box = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: copy_w,
-            bottom: copy_h,
-            back: 1,
-        };
-        unsafe {
+            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
             self.context.CopySubresourceRegion(
                 &back,
                 0,
+                vp.x as u32,
+                vp.y as u32,
                 0,
+                staging,
                 0,
-                0,
-                &bp.staging_bgra,
-                0,
-                Some(&src_box),
+                None,
             );
         }
         Ok(())
+    }
+}
+
+impl Drop for D3D11Renderer {
+    fn drop(&mut self) {
+        let _ = self.retire(true);
+        if !self.waitable.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.waitable);
+            }
+        }
     }
 }
