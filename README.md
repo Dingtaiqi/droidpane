@@ -1,6 +1,33 @@
-# droidpane
+# DroidPane 0.2.0
 
-面向已授权 Android 设备的 Rust 宿主和 shell 身份 DEX Agent。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。多屏通过独立会话并发，视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 从 Windows 开始
+
+授权目标设备的 ADB 连接，在同一目录运行以下命令。`doctor` 和 `displays` 只读。打开实时窗口时程序才部署临时 DEX，并按需使用独立的输入、视频和文件会话。关闭窗口后释放这些会话。
+
+```powershell
+.\droidlink.exe doctor
+.\droidlink.exe displays
+.\droidpane-gui.exe --display 0 --codec h264 --width 720 --height 1280 --fps 60
+```
+
+多台设备时在程序名后指定 `--serial SERIAL`。需要 HEVC 时改为 `--codec hevc`，Windows 需安装可用的 HEVC 解码器。默认使用 Media Foundation。遇到旧驱动可用 `--no-dxgi-zero-copy` 固定到系统内存 NV12 上传。运行 `droidpane-gui --help` 查看完整选项。
+
+| 操作 | 结果 |
+| --- | --- |
+| 鼠标左键、拖动、Ctrl 加左键拖动 | 单指点击或拖动。带 Ctrl 时以按下点为中心对称缩放，越界时收缩双指间距 |
+| 滚轮、水平滚轮 | 按指针所在的源屏位置投递 Android 滚动事件，保留小于一格的增量 |
+| 右键、Alt+B | 返回 |
+| 中键、Alt+H | 主页 |
+| 方向键、功能键、Enter、Backspace、Tab、修改键组合 | 发送 Android KeyEvent。在应用文本框中直接输入文字，IME 的 UTF-16 代理对会合成为一个 Unicode 字符 |
+| Ctrl+C、Ctrl+V | 仅在操作时同步纯文本。复制等待 Android 的新内容，粘贴先验证 Android 剪贴板写入。权限不足时提示，不粘贴上一次的内容 |
+| 拖放 1 至 32 个普通文件 | 工作线程逐个上传至 `/sdcard/Download/`。标题显示文件名、进度与速率。重名拒绝覆盖 |
+| Alt+F 或 F11 | 在当前显示器切换无边框全屏。Esc 退出全屏，实时窗口内的 Esc 交给 Android。关闭窗口可用 Alt+F4 |
+| Alt+S | 按最后成功呈现的源图尺寸写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
+| Alt+I | 切换标题栏的帧率、码率、解码与呈现模式、延迟和丢帧统计 |
+
+剪贴板同步不后台轮询。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
 
 ## 构建和离线复验
 
@@ -22,7 +49,7 @@ CT 104 的工作目录为 `/root/work/pve-projects/droidlink-rs`。使用上级�
 ../serial target/release/droidlink self-test --stress 16384
 ```
 
-Windows 仅需 `target/x86_64-pc-windows-gnu/release/droidlink.exe`。不需要将 JAR、源码或缓存拷到 Windows。CLI 使用 `PATH` 中的 adb，或将 `ADB` 环境变量设置为本机 adb 可执行文件全路径。支持本机默认 5037、`ANDROID_ADB_SERVER_PORT` 或 `ADB_SERVER_SOCKET=tcp:127.0.0.1:PORT`。
+Windows 使用 `target/x86_64-pc-windows-gnu/release/` 下的 `droidlink.exe` 和 `droidpane-gui.exe`，两者都内嵌同一 Agent。不需要将 JAR、源码或缓存拷到 Windows。CLI 使用 `PATH` 中的 adb，或将 `ADB` 环境变量设置为本机 adb 可执行文件全路径。支持本机默认 5037、`ANDROID_ADB_SERVER_PORT` 或 `ADB_SERVER_SOCKET=tcp:127.0.0.1:PORT`。
 
 ## 命令
 
@@ -56,11 +83,11 @@ droidlink clip-set "Hello"
 droidlink clip-get
 ```
 
-* 显示编号应取自 displays。坐标是目标屏当前逻辑像素，不会随编码分辨率自动映射。多指每四个数字为一条轨迹的起止坐标，最多十指，共同持续 2 至 60000 ms。端点之间约每 8 ms 一次 MOVE。非常短的物理位移仍受 Android 应用触控阈值约束。
+* 显示编号应取自 displays。坐标是目标屏当前逻辑像素，不会随编码分辨率自动映射。命令行坐标与 GUI 不同，GUI 会按当前可见内容映射。多指每四个数字为一条轨迹的起止坐标，最多十指，共同持续 2 至 60000 ms。端点之间约每 8 ms 一次 MOVE。非常短的物理位移仍受 Android 应用触控阈值约束。
 * 每个视频会话选择已有的源屏。独立启动多个进程可并行采集，无需共享文件或输入通道。断线可重建会话和映射并重新计时，允许重试 0 至 10 次，默认 4 次。退避依次为 200、400、800、1600、3200 ms，之后上限 5 秒。同一序列号上 `pull --resume` 可在传输断开后重试 3 次。输入、上传和剪贴板操作均不自动重放。遇到错误应核对设备端实际状态再决定是否重试。
 * 接收端完成 SHA-256 校验才发布文件，拒绝覆盖已有文件。宿主使用同目录硬链接发布，目标文件系统需支持硬链接。Android 依赖 shell 文件权限。剪贴板仅传输 UTF-8 文本，上限 256 KiB，受 Android 系统策略约束。不要在命令行中放敏感内容。
 * 仅显式 `droidlink doctor --debug-root` 触发单独的特权探针，在基础检查前即固定设备序列号，断开时不会自动切换设备。基础检查与额外探针分段显示。探针通过设备已有的 su 命令确认实际 UID 为 0，并要求 display 和 input 两组过滤结果均非空，任一失败或超时均报错。普通会话和 IPC 均无此功能。
-* DEX 的最低 API 为 29。镜像、输入和剪贴板依赖 Android 非公开接口与 shell 权限，目标是支持相应 API 的较新版本。低版本或 OEM 限制下会返回错误。镜像需要支持给定几何尺寸与帧率的硬件编码器。受保护内容可能空白。这里没有视频解码或 GUI。
+* DEX 的最低 API 为 29。镜像、输入和剪贴板依赖 Android 非公开接口与 shell 权限，目标是支持相应 API 的较新版本。低版本或 OEM 限制下会返回错误。镜像需要支持给定几何尺寸与帧率的硬件编码器。受保护内容可能空白。Linux 使用命令行或外部消费者，Windows 另有原生渲染窗口。
 
 ## 流式文件
 
@@ -138,47 +165,56 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 19 PREFIX | u64 上传偏移或下载总长、32 字节前缀摘要 |
 | 20 PROCEED | 空，前缀一致后允许发送 BLOCK，结束时 DIGEST 覆盖整个文件 |
 | 21 LIVE_TOUCH | 空，开启低延迟持久交互触控会话（`TOUCH` 即时注入，`ACK` 按抬起边界返回，`PING`/`PONG` 保活，`END` 关闭） |
+| 22 KEY | 两个 u32，Android 键码和修饰键位。每个请求配对按下和抬起 |
+| 23 TEXT | 有效 UTF-8，1 至 262144 字节。普通可映射字符通过虚拟键盘，其他文字经校验后粘贴 |
+| 24 COPY、25 CLIP_TEXT | 空请求和本次复制产生的 UTF-8 文本，禁止 NUL |
+| 26 REJECTED | u32，1 表示文本或剪贴板不可用，2 表示输入被拒绝。连接仍可继续使用 |
+| 27 SCROLL | 逻辑位置 x、y 各一个 u32，竖向和横向增量各一个 i32，每格 120 |
+| 28 PASTE | UTF-8 文本，先写入设备剪贴板并回读确认，再执行粘贴 |
+| 29 VIDEO_CONFIG | 六个 u32，编码、逻辑宽高、旋转四分之一圈数、编码宽高。沿用下一帧序号，不消耗 VIDEO 序列 |
+| 30 CANCEL_TOUCH | 空载荷，在旧窗口失去捕获或源屏变化时取消尚未结束的触控 |
 
+输入请求序号从 1 递增，跳过 0。ACK、拒绝和文本回复均须匹配请求的显示编号与序号。握手和一组手势结束的 ACK 仍用 0。生产宿主与 Agent 必须配套更新。
 
-## Windows 原生高性能 GUI（`droidpane-gui`）
+## 原生窗口与性能复现
 
-`droidpane-gui.exe`（亦可经 `droidlink.exe gui [options]` 启动）为纯原生 Win32 + Direct3D 11 桌面端，零 Electron / SDL2 / Qt 依赖，单个 EXE 约 2.2 MB：
-
-* **渲染路径**：`DXGI_SWAP_EFFECT_FLIP_DISCARD` 双缓冲 Flip-Model 交换链 + `FRAME_LATENCY_WAITABLE_OBJECT`（最大排队延迟 1 帧）+ 单遍 GPU `ID3D11VideoProcessor`（NV12 → BGRA 缩放/居中等比留黑，不支持时自动回退至 BGRA 上传）。支持 `--vsync` 开关，关闭时自动探测 `DXGI_PRESENT_ALLOW_TEARING`。
-* **解码后端**（`--decoder auto|mf|ffmpeg`）：默认优先调用 Windows 内置 Media Foundation MFT（`mf-h264` / `mf-hevc`，零外部依赖，开启 `MF_LOW_LATENCY`，EOS 使用 `MFT_MESSAGE_COMMAND_DRAIN` 排空缓冲）；不可用时自动回退低延迟 `ffmpeg` 管道。
-* **极低延迟队列与触控**：单槽最新帧邮箱（`FrameMailbox`）覆盖未消费旧帧避免积压；独立持久 `LIVE_TOUCH`（opcode `21`）会话即时派发点击、拖动、双指捏合与滚轮滑动。
-* **常用命令**：
+可直接使用 `droidpane-gui.exe`，或经 `droidlink.exe gui [options]` 启动。同一台机器使用相同帧数、尺寸和 VSync 设置比较。示例中的基准依赖 PATH 的 FFmpeg 在内存生成压缩流，播放手机画面走原生 MF 时无需 FFmpeg。
 
 ```powershell
-# 直连已授权 ADB 设备（默认主屏，H.264，自动选择解码器）
-.\droidpane-gui.exe --display 0 --width 720 --height 1280 --fps 60 --codec h264
-
-# 零拷贝只读挂载已有 `droidlink stream` 共享内存映射
-.\droidpane-gui.exe --shm Local\DroidLink-xxxx
-
-# 实时动画 GPU 窗口演示 / 端到端解码与 D3D11 基准测试
+.\droidpane-gui.exe --ui-self-test
 .\droidpane-gui.exe --demo --seconds 2
-.\droidpane-gui.exe --bench-frames 240 --decoder mf --codec h264 --width 1280 --height 720
+.\droidpane-gui.exe --hidden --bench --codec h264 --width 1280 --height 720 --decoder mf
+.\droidpane-gui.exe --hidden --bench --codec h264 --width 1280 --height 720 --decoder mf --no-dxgi-zero-copy
+.\droidpane-gui.exe --shm Local\DroidLink-EXAMPLE
 ```
 
-* **快捷键与操作**：`F11` 全屏切换 · `Ctrl+拖动` 双指捏合缩放 · `鼠标滚轮` 纵向滑动 · `Esc` 退出全屏/关闭窗口。
+`--bench` 默认计时 300 帧，另有 8 帧预热，`--bench-frames N` 可调整。`--hidden` 不激活窗口。隐藏的实时会话还须加 `--live-seconds N`（1 至 600 秒）。SHM 模式只读，名称来自另一个进程的 `mapping=` 输出。编码字节在读锁内复制，DXGI 零拷贝指解码后的 NV12 纹理到视频处理器之间的路径。
 
-### Windows 11 实机基准（1280×720，`d3d11-vp` Flip-Model）
+### Windows 11 参考数据
 
-| 解码器 | 编码 | 渲染 / 编码帧 | 解码 P50 / P99 | GPU 呈现 P50 / P99 | 总吞吐 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `mf-h264`（零外部依赖） | H.264 | 240 / 240 | 1.85 ms / 3.59 ms | 1.09 ms / 3.03 ms | **299.44 FPS** |
-| `mf-hevc`（零外部依赖） | HEVC | 240 / 240 | 2.32 ms / 14.95 ms | 1.39 ms / 3.49 ms | **225.93 FPS** |
-| `ffmpeg-h264` | H.264 | 210 / 240 | 0.03 ms / 3.79 ms | 1.94 ms / 4.64 ms | **364.74 FPS** |
-| `ffmpeg-hevc` | HEVC | 176 / 240 | 0.04 ms / 12.90 ms | 3.56 ms / 6.88 ms | **202.85 FPS** |
-| `synth-nv12`（`--demo` 720×1280） | NV12 | 640 / 640 | — | 1.59 ms / 4.22 ms | **319.84 FPS** |
+2026-12-27 在同一 Windows 11 x64 主机按 8 种组合各测 3 轮、每轮 300 帧。表中列出各轮 FPS 的中位数，均用隐藏窗口、匹配源尺寸的渲染区域和关闭的 VSync。24 轮全部通过色卡校验，最大通道误差 2。此处为本机吞吐，不能推算手机采集或屏幕刷新速率。计时及真实路径判据见 [GPU.md](GPU.md)。
 
-> 注：`--bench-frames` 通过本机 `ffmpeg` 自动探测可用编码器生成测试码流；`ffmpeg-*` 管道解码结束时未完全排空尾帧，日常投屏推荐默认的 Media Foundation MFT（`--decoder mf` / `auto`）。
+| 编码 | 尺寸 | DXGI 直连 FPS | CPU 上传 FPS |
+| --- | --- | ---: | ---: |
+| H.264 | 1280×720 | 711.97 | 351.56 |
+| H.264 | 1920×1080 | 398.15 | 170.97 |
+| HEVC | 1280×720 | 664.85 | 222.62 |
+| HEVC | 1920×1080 | 398.05 | 133.66 |
+
+### 设备验收
+
+先看 [私有显示实验说明](droidlink-android/DISPLAY-LAB.md)。在第一个终端运行 `droidlink display-lab 36 --codec-bars`，以本次 `LAB_READY` 返回的非零显示编号替换第二个终端命令中的 `N`。
+
+```powershell
+.\droidpane-gui.exe --display N --hidden --live-seconds 33 --lab-bars --codec hevc --decoder mf --fps 30
+```
+
+该检查要求每代实际呈现后核对颜色及内存 PNG，至少四代。只有在 `LAB_LOCAL_INPUT=true keys=1 scroll=1` 时才附加 `--lab-controls`。它向本进程隐藏 HWND 发送方向键和滚轮消息，核对实验 View 的 ACK。`--lab-drop PATH` 会经真实 WM_DROPFILES 和 FilesV2 将指定文件上传到设备 Download 目录，请只选择明确允许上传的测试文件。普通窗口不会自动发测试事件。
 
 ## 验收范围
 
-* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、20 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
+* 运行 `conformance/run.sh` 检查 Rust 与 JVM 双向兼容性，覆盖触控、30 种操作码、截断和损坏输入、空文件和双向 134217901 字节文件。Java 文件回归限制堆为 32 MiB，上传中断后从 524288 字节恢复，下载从 12345 字节恢复。JVM 视频输出还交给 Rust 逐包核验两种编码的 STAMP、VIDEO、END 和换代前后的快照字节。Linux 模拟 ADB 检查主动断开、Python 回调取消、连续和定时模式、提前 END、实时重连数、SIGINT 打断 READY、SIGTERM 期间的转发清理和设备热插拔。
 * `droidlink-proto/examples/codec-check.rs` 编译为 `codec-check.exe`，依赖系统 PATH 中带 libopenh264 与 libkvazaar 的 FFmpeg。测试在内存中生成 48 帧视频，分别对 H.264、HEVC 的 Annex-B 重复配置和四字节长度前缀启动配置进行解码。四组各故意丢失 2 帧，抑制后续 15 个依赖帧，对 10 个恢复快照合计 48 帧逐像素比对完整流的解码结果。
 * Windows 的 16384 帧合成压力样本处理 1073741836 字节，跳过 20 次发布，独立进程在两次恢复点和最后一个完整 GOP 核对 SHA-256。实时分位数与吞吐受机器负载影响，模拟结果不代表真机编码或 USB 传输性能。
 * GNU Windows 目标固定 PE 时间戳为零，同一工具链和目录重链接两次的 CLI 与 codec-check 各自哈希一致。该比较不保证换路径、编译器版本或依赖后逐字节一致。
-* 真机只做只读枚举、基础诊断和内存回显。实际硬件编码、注入、动态显示、设备文件、剪贴板和提权探针仍需在获准的测试设备验证。
+* 本轮在用户授权的主屏上验证两种编码的短时镜像。私有显示独立检查真实方向与尺寸变化、硬件编码、端到端色卡和临时文件。方向键及滚轮发送到设备上未附着的实验 View，不改变前台应用。普通应用焦点和系统剪贴板权限仍依赖设备策略。

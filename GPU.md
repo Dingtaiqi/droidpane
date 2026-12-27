@@ -8,7 +8,7 @@
 foreach ($codec in "h264", "hevc") {
     foreach ($width in 1280, 1920) {
         $height = if ($width -eq 1280) { 720 } else { 1080 }
-        $common = @("--bench-frames", "300", "--decoder", "mf", "--codec", $codec, "--width", $width, "--height", $height)
+        $common = @("--hidden", "--bench-frames", "300", "--decoder", "mf", "--codec", $codec, "--width", $width, "--height", $height)
         .\droidpane-gui.exe @common
         .\droidpane-gui.exe @common --no-dxgi-zero-copy
     }
@@ -50,5 +50,7 @@ foreach ($codec in "h264", "hevc") {
 1. `color_source` 在预热时回读解码后 NV12，给出六组 Y-U-V 和最大码值偏差。
 2. `color_vp` 回读处理器实际配置。新版接口应报告 `api=dxgi input=8 output=0`，代表 BT.709 有限范围输入、全范围 RGB 输出。旧接口通过位域配置矩阵及量程。
 3. `color_probe` 在翻转前读取后缓冲区六个中心像素，按 RGB 顺序输出十六进制。每通道最大容差为 12，兼顾有损编码；来源码值和输出 RGB 均需达标，且元数据应为 BT.709 有限范围。纯 CPU 参考测试使用更严格的单码值容差，另测 BT.601、全范围和行填充。
+
+真实手机 HEVC 输出在 960×540 横屏时可能不提供 MF 的 YUV 矩阵。调整前按尺寸推断 BT.601，色卡最大通道误差 22。现在对省略矩阵的输出使用流约定的 BT.709，对省略范围的输出使用有限范围。显式报告的矩阵、范围各自保留。四代私有显示实测均为 `input=8 output=0`，最大通道误差 1。
 
 复核时 Windows H.264 直连样本的 `max_code_error=0`，RGB 依次为 `000000,ffffff,ff0100,00ff01,0100ff,808080`，最大偏差为 1。此样本用于核对色彩，完整性能比较需以本机各组合的 `bench` 输出为准。
