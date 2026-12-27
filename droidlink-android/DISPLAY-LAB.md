@@ -10,6 +10,18 @@
 4. 仅当本次 `LAB_READY` 同时报告 `LAB_LOCAL_INPUT=true keys=1 scroll=1` 时，可由 GUI 发送无修饰的方向键和滚轮。不要向实验屏发送系统快捷键、触控、文字、复制或粘贴。独立的 `clip-get` 和 `clip-set` 操作设备剪贴板，不能用于实验。
 5. 等待 `LAB_RESULT`。正常结束时实验会关闭监听、释放显示和图像接收器，退出钩子只删除与自身 CLASSPATH 完全相同的随机 JAR。异常断电、强杀或断连时，仍需由主机核对本次 JAR 和转发是否清理。
 
+## 双屏并发
+
+在两个终端分别启动 `droidlink display-lab 24 --codec-bars 1920x1080`。固定尺寸模式接受 1280×720、1920×1080 及对应竖屏，不改变方向。取两条 `LAB_READY` 中经核验的正整数 ID，替换下例中的 `A,B`。
+
+```powershell
+.\droidpane-gui.exe --displays A,B --hidden --live-seconds 16 --lab-bars --lab-fixed --width 1920 --height 1080 --codec hevc --decoder mf --lab-close-first 9
+```
+
+先检查同一设备、管理器和各窗视频路径，再检查 `after_first_close` 与两个 `LAB_RESULT`。`--lab-close-first` 只向本进程的第一个隐藏窗口发送 WM_CLOSE。第二窗必须在第一窗清理完毕后仍有成功呈现的帧。固定模式每个窗口核对一次色卡和内存 PNG。方向变更回归仍用原来的四代模式。
+
+`--lab-abr` 在第 2 至第 4 秒刻意降低第一个实验窗口的消费频率，以验证真实邮箱积压时的调码与恢复。只在固定的隐藏私屏会话中使用，至少运行 10 秒。确认 `abr` 与 `bitrate_ack` 行里有连续下调和后续恢复。测量正常渲染性能时应移除此选项。
+
 ## 结果含义
 
 | 标记 | 可以判断的事实 |
