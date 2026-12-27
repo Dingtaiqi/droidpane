@@ -5,25 +5,29 @@ import java.nio.ByteBuffer;
 import static link.Wire.*;
 
 final class ControlsProbe implements Controls.Target {
-    private int keys,scrolls,copies,typed,pasted,cancels;
+    private int attempts,keys,scrolls,copies,typed,pasted,cancels;
 
     public void key(int display,int code,int meta) throws Exception {
+        attempts++;
         if(code==67)throw new IOException("denied");
         check(display==17 && (code==66 && meta==0x1001 || code==22 && meta==0),"key mismatch");keys++;
     }
     public String copy(int display) throws Exception {
+        attempts++;
         if(copies++>0)throw new IOException("private diagnostic");
         check(display==17,"copy display");return "选区 🐧";
     }
     public void text(int display,String text,boolean paste) throws Exception {
+        attempts++;
         check(display==17 && text.equals(paste?"粘贴\n中😀":"中文 😀"),"UTF-8");
         if(paste)pasted++;else typed++;
     }
     public void scroll(int display,int x,int y,int v,int h) throws Exception {
+        attempts++;
         check(display==17 && x==144 && y==450 && v==-240 && h==60,"wheel mismatch");
         scrolls++;
     }
-    public void cancel(){cancels++;}
+    public void cancel(){attempts++;cancels++;}
 
     static void run(Wire w) throws Exception {
         w.read().expect(LIVE_TOUCH,17,0);
@@ -31,7 +35,7 @@ final class ControlsProbe implements Controls.Target {
         ControlsProbe target=new ControlsProbe();
         Controls controls=new Controls(target,17);
         for(int i=0;i<8;i++)controls.apply(w,w.read());
-        check(target.keys==1 && target.scrolls==1 && target.copies==2 &&
+        check(target.attempts==8 && target.keys==1 && target.scrolls==1 && target.copies==2 &&
             target.typed==1 && target.pasted==1 && target.cancels==1,"dispatch counts");
         VideoOutput v=new VideoOutput(w,17,0,()->0,true);
         v.configuration(new Screens.Mode(3200,1440,1),1280,576);
@@ -69,10 +73,14 @@ final class ControlsProbe implements Controls.Target {
             if(len>0)check(replies.getInt(offset+28)==(seq<=2?2:1),"lab rejection reason");
             replies.position(offset+28+len);
         }
-        check(!replies.hasRemaining() && target.keys==1 && target.scrolls==1 && target.cancels==1
+        check(!replies.hasRemaining() && target.attempts==3 && target.keys==1 && target.scrolls==1 && target.cancels==1
                 && target.copies==0 && target.typed==0 && target.pasted==0,"lab isolation");
     }
     public static void main(String[] args) throws Exception {
+        for(int code=1;code<=337;code++){
+            check(Controls.neutral(code,0)==(code>=19 && code<=22),"unexpected lab key");
+            check(!Controls.neutral(code,0x1000),"modified lab key");
+        }
         labIsolation();
         System.out.println("JVM isolated display controls, clipboard rejection and sequence recovery PASS");
         invalid(KEY,17,1,new byte[8]);
