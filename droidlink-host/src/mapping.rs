@@ -282,6 +282,9 @@ pub fn inspect(name: &str) -> Result<String> {
 }
 
 pub struct ShmSnapshot {
+    pub native_width: u32,
+    pub native_height: u32,
+    pub rotation: u32,
     pub seq: u32,
     pub first_seq: u32,
     pub width: u32,
@@ -332,7 +335,19 @@ impl ShmReader {
             return Ok(None);
         }
         let pts_us = u64::from(field(32)) | (u64::from(field(36)) << 32);
+        ensure!(
+            (64..=8192).contains(&field(24))
+                && (64..=8192).contains(&field(28))
+                && field(40) <= 1
+                && field(52) <= 3
+                && (1..=65536).contains(&field(56))
+                && (1..=65536).contains(&field(60)),
+            "invalid shared frame geometry"
+        );
         Ok(Some(ShmSnapshot {
+            rotation: field(52),
+            native_width: field(56),
+            native_height: field(60),
             seq,
             first_seq: field(44),
             width: field(24),

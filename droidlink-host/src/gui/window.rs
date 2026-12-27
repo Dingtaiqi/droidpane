@@ -1,0 +1,603 @@
+//! Win32 messages are handled on the owner thread. Never keep a RefCell
+//! borrow across a call that may synchronously send another window message.
+use super::{
+    input::{Action, Characters, Coord, InputQueue, Phase, key_code},
+    layout::{Bounds, Viewport},
+    native,
+};
+use anyhow::{Result, ensure};
+use droidlink_proto::controls::{self, Command};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::mpsc::SyncSender,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            Gdi::{
+                BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow, ScreenToClient,
+            },
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{
+                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+            },
+            Input::KeyboardAndMouse::{
+                GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+#[derive(Default)]
+struct State {
+    quit: bool,
+    resize: Option<(u32, u32)>,
+    saved: Option<(i32, WINDOWPLACEMENT, Option<Bounds>)>,
+    input: Option<InputQueue>,
+    upload: Option<SyncSender<Vec<PathBuf>>>,
+    view: Option<(Viewport, u32, u32)>,
+    drag: Option<Drag>,
+    text: Characters,
+    capture: bool,
+    hide_stats: bool,
+    status: Option<(String, Instant)>,
+}
+#[derive(Clone, Copy)]
+struct Drag {
+    anchor: Option<Coord>,
+    last: Coord,
+}
+thread_local! {
+    static STATE:RefCell<State>=RefCell::new(State::default());
+}
+
+fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    STATE.with_borrow_mut(f)
+}
+pub fn connect(input: InputQueue, upload: SyncSender<Vec<PathBuf>>) {
+    state(|st| {
+        st.input = Some(input);
+        st.upload = Some(upload);
+    });
+}
+pub fn status(text: impl Into<String>) {
+    state(|st| st.status = Some((text.into(), Instant::now())));
+}
+pub fn take_capture() -> bool {
+    state(|st| std::mem::take(&mut st.capture))
+}
+pub fn stats_enabled() -> bool {
+    state(|st| !st.hide_stats)
+}
+pub fn set_title(hwnd: HWND, base: &str, detail: &str) {
+    let mut title = base.to_string();
+    if stats_enabled() && !detail.is_empty() {
+        title.push_str("  ·  ");
+        title.push_str(detail);
+    }
+    state(|st| {
+        if let Some((msg, at)) = &st.status
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            title = format!("{base}  ·  {msg}");
+        }
+    });
+    let wide: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+fn send(action: Action) -> bool {
+    let accepted = state(|st| st.input.as_ref().is_some_and(|q| q.enqueue(action)));
+    if !accepted {
+        status("Input is busy or offline");
+    }
+    accepted
+}
+fn key(code: u32, meta: u32) {
+    send(Action::Request(Command::Key { code, meta }));
+}
+
+pub fn viewport(v: Viewport, w: u32, h: u32) {
+    state(|st| st.view = Some((v, w, h)));
+}
+fn position(x: i32, y: i32) -> Option<Coord> {
+    let (v, w, h) = state(|st| st.view)?;
+    v.map_to_device(x, y, w, h)
+}
+fn coords(lp: LPARAM) -> (i32, i32) {
+    (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
+}
+fn touch(phase: Phase, drag: Drag) -> bool {
+    if let Some((x, y)) = drag.anchor {
+        let Some((_, w, h)) = state(|st| st.view) else {
+            return false;
+        };
+        let [a, b] = Viewport::pinch_pair(x, y, drag.last.0, drag.last.1, w, h);
+        return send(Action::Touch(phase, a, Some(b)));
+    }
+    send(Action::Touch(phase, drag.last, None))
+}
+fn cancel_drag() {
+    if state(|st| st.drag.take().is_some()) {
+        send(Action::Request(Command::CancelTouch));
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+pub fn invalidate() {
+    cancel_drag();
+    state(|st| st.view = None);
+}
+fn pointer(hwnd: HWND, msg: u32, lp: LPARAM) {
+    let (x, y) = coords(lp);
+    let point = position(x, y);
+    match msg {
+        WM_LBUTTONDOWN => {
+            let Some(p) = point else {
+                return;
+            };
+            if !state(|st| st.input.is_some()) {
+                return;
+            }
+            let pinch = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let drag = Drag {
+                anchor: pinch.then_some(p),
+                last: p,
+            };
+            if touch(Phase::Start, drag) {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                state(|st| st.drag = Some(drag));
+            }
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP => {
+            let Some(mut drag) = state(|st| st.drag) else {
+                return;
+            };
+            if let Some(p) = point {
+                drag.last = p;
+            }
+            if msg == WM_LBUTTONUP {
+                state(|st| st.drag = None);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                touch(Phase::End, drag);
+            } else if point.is_some() {
+                state(|st| st.drag = Some(drag));
+                touch(Phase::Drag, drag);
+            }
+        }
+        _ => {}
+    }
+}
+fn wheel(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    let (x, y) = coords(lp);
+    let mut point = POINT { x, y };
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return;
+    }
+    let Some((x, y)) = position(point.x, point.y) else {
+        return;
+    };
+    let delta = (wp.0 >> 16) as i16 as i32;
+    if delta != 0 {
+        let (vertical, horizontal) = if msg == WM_MOUSEWHEEL {
+            (delta, 0)
+        } else {
+            (0, delta)
+        };
+        send(Action::Request(Command::Scroll {
+            x,
+            y,
+            vertical,
+            horizontal,
+        }));
+    }
+}
+fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
+    let held = |v: u16| unsafe { GetKeyState(i32::from(v)) } < 0;
+    let shift = held(VK_SHIFT.0);
+    let ctrl = held(VK_CONTROL.0);
+    let alt = held(VK_MENU.0) || (sys && lp.0 & (1 << 29) != 0);
+    let repeating = lp.0 & (1 << 30) != 0;
+    let altgr = ctrl && held(VK_RMENU.0);
+    if altgr {
+        return false;
+    }
+    if alt && !ctrl {
+        match vk {
+            0x46 | 0x48 | 0x42 | 0x53 | 0x49 => {
+                if !repeating {
+                    match vk {
+                        0x46 => toggle(hwnd),
+                        0x48 => key(3, 0),
+                        0x42 => key(4, 0),
+                        0x53 => state(|st| st.capture = true),
+                        _ => state(|st| st.hide_stats = !st.hide_stats),
+                    }
+                }
+                return true;
+            }
+            0x73 => return false, // Alt+F4 is still a desktop close request.
+            _ => {}
+        }
+    }
+    if vk == 0x7a && !alt && !ctrl && !shift {
+        if !repeating {
+            toggle(hwnd);
+        }
+        return true;
+    }
+    if vk == 0x1b && state(|st| st.saved.is_some()) {
+        if !repeating {
+            toggle(hwnd);
+        }
+        return true;
+    }
+    if !state(|st| st.input.is_some() && st.view.is_some()) {
+        if vk == 0x1b {
+            state(|st| st.quit = true);
+            return true;
+        }
+        return false;
+    }
+    if ctrl && !alt && !shift && matches!(vk, 0x43 | 0x56) {
+        if !repeating {
+            if vk == 0x43 {
+                send(Action::Copy(native::clipboard_version()));
+            } else {
+                match native::read_clipboard(hwnd) {
+                    Ok(text) => {
+                        send(Action::Request(Command::Paste(text)));
+                    }
+                    Err(_) => status("No usable Windows clipboard text"),
+                }
+            }
+        }
+        return true;
+    }
+    let meta = if ctrl { controls::CTRL } else { 0 }
+        | if shift { controls::SHIFT } else { 0 }
+        | if alt { controls::ALT } else { 0 };
+    if let Some(code) = key_code(vk, ctrl || alt) {
+        key(code, meta);
+        true
+    } else {
+        false
+    }
+}
+fn character(c: char) {
+    if !c.is_control() && state(|st| st.input.is_some() && st.view.is_some()) {
+        send(Action::Request(Command::Text(c.to_string())));
+    }
+}
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => state(|st| st.quit = true),
+        WM_DESTROY => {
+            state(|st| st.quit = true);
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+        WM_SIZE => {
+            let w = (lp.0 & 0xffff) as u32;
+            let h = ((lp.0 >> 16) & 0xffff) as u32;
+            state(|st| {
+                st.resize = Some((w, h));
+                if let Some((_, nw, nh)) = st.view {
+                    st.view = Some((Viewport::fit(w, h, nw, nh), nw, nh));
+                }
+            });
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if keyboard(hwnd, wp.0 as u16, msg == WM_SYSKEYDOWN, lp) => {}
+        WM_SYSCHAR => {}
+        WM_CHAR => {
+            if let Some(c) = state(|st| st.text.accept(wp.0 as u16)) {
+                character(c);
+            }
+        }
+        WM_UNICHAR => {
+            if wp.0 == 0xffff {
+                return LRESULT(1);
+            }
+            if let Some(c) = char::from_u32(wp.0 as u32) {
+                character(c);
+            }
+        }
+        WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            state(|st| st.text = Characters::default());
+            cancel_drag();
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => pointer(hwnd, msg, lp),
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            if state(|st| st.view.is_some()) {
+                key(if msg == WM_RBUTTONDOWN { 4 } else { 3 }, 0);
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => wheel(hwnd, msg, wp, lp),
+        WM_DROPFILES => {
+            let batch = native::dropped_files(wp.0);
+            match batch {
+                Ok(files)
+                    if state(|st| {
+                        st.upload
+                            .as_ref()
+                            .is_some_and(|tx| tx.try_send(files.clone()).is_ok())
+                    }) =>
+                {
+                    status("Queued for Download")
+                }
+                _ => status("Drop refused or queue full"),
+            }
+        }
+        WM_DPICHANGED if lp.0 != 0 => {
+            // The suggested RECT is only valid inside the message handler.
+            let r = unsafe { *(lp.0 as *const RECT) };
+            if state(|st| st.saved.is_none()) {
+                let work = monitor(hwnd, false);
+                let b = bounds(r);
+                place(hwnd, b.place(work, (b.w, b.h), 0, false));
+            }
+        }
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    LRESULT(0)
+}
+fn bounds(r: RECT) -> Bounds {
+    Bounds {
+        x: r.left,
+        y: r.top,
+        w: r.right - r.left,
+        h: r.bottom - r.top,
+    }
+}
+fn monitor(hwnd: HWND, full: bool) -> Bounds {
+    let mut m = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let display = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(display, &mut m).as_bool() {
+            return Bounds {
+                x: 0,
+                y: 0,
+                w: GetSystemMetrics(SM_CXSCREEN),
+                h: GetSystemMetrics(SM_CYSCREEN),
+            };
+        }
+    }
+    bounds(if full { m.rcMonitor } else { m.rcWork })
+}
+fn place(hwnd: HWND, r: Bounds) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+fn toggle(hwnd: HWND) {
+    let prior = state(|st| st.saved.take());
+    unsafe {
+        if let Some((style, saved, hidden)) = prior {
+            SetWindowLongW(hwnd, GWL_STYLE, style);
+            // SetWindowPlacement can restore a normal show command even
+            // when a test window has never been visible.
+            if let Some(r) = hidden {
+                place(hwnd, r);
+            } else {
+                let _ = SetWindowPlacement(hwnd, &saved);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        } else {
+            let mut saved = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut saved).is_err() {
+                return;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let hidden = if !IsWindowVisible(hwnd).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err() {
+                    return;
+                }
+                Some(bounds(rect))
+            } else {
+                None
+            };
+            state(|st| st.saved = Some((style, saved, hidden)));
+            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+            place(hwnd, monitor(hwnd, true));
+        }
+    }
+}
+pub fn fit(hwnd: HWND, w: u32, h: u32, initial: bool) -> Result<(u32, u32)> {
+    unsafe {
+        if state(|st| st.saved.is_none()) && !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+        {
+            let work = monitor(hwnd, false);
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect)?;
+            let old = bounds(rect);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let mut border = RECT::default();
+            let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+            AdjustWindowRectExForDpi(&mut border, style, false, WINDOW_EX_STYLE(0), dpi)?;
+            let b = bounds(border);
+            let maxw = (work.w - b.w).max(1) as u32;
+            let maxh = (work.h - b.h).max(1) as u32;
+            let limit = if initial {
+                (w.max(320).min(maxw), h.max(240).min(maxh))
+            } else {
+                let long = (old.w - b.w).max(old.h - b.h).max(240) as u32;
+                (long.min(maxw), long.min(maxh))
+            };
+            let v = Viewport::fit(limit.0, limit.1, w, h);
+            let size = (v.width as i32 + b.w, v.height as i32 + b.h);
+            place(hwnd, old.place(work, size, (dpi / 8) as i32, initial));
+        }
+        client(hwnd)
+    }
+}
+pub fn client(hwnd: HWND) -> Result<(u32, u32)> {
+    let mut r = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut r)?;
+    }
+    Ok((
+        (r.right - r.left).max(0) as u32,
+        (r.bottom - r.top).max(0) as u32,
+    ))
+}
+pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
+    let mut msg = MSG::default();
+    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        if msg.message == WM_QUIT {
+            return (true, None);
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    state(|st| (st.quit, st.resize.take()))
+}
+
+pub struct Window(pub HWND);
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+        state(|st| *st = State::default());
+    }
+}
+impl Window {
+    pub fn create(title: &str, w: u32, h: u32, hidden: bool, live: bool) -> Result<Self> {
+        state(|st| *st = State::default());
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let instance = GetModuleHandleW(None)?;
+            let class = w!("DroidPaneWindowClass");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            let style = if hidden && !live {
+                WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW
+            };
+            AdjustWindowRectExForDpi(
+                &mut rect,
+                style,
+                false,
+                WINDOW_EX_STYLE(0),
+                GetDpiForSystem(),
+            )?;
+            let name: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR(name.as_ptr()),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let window = Self(hwnd);
+            let dark = 1i32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const i32).cast(),
+                4,
+            );
+            if live {
+                native::allow_files(hwnd);
+            }
+            if !hidden {
+                fit(hwnd, w, h, true)?;
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            } else {
+                let (x, y) = client(hwnd)?;
+                ensure!(x > 0 && y > 0, "hidden client has no extent");
+            }
+            Ok(window)
+        }
+    }
+}
+
+/// Exercise the real owner thread and its own hidden HWND without synthesizing
+/// global desktop input or touching the system clipboard.
+pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
+    let alt =
+        |vk| unsafe { SendMessageW(hwnd, WM_SYSKEYDOWN, Some(WPARAM(vk)), Some(LPARAM(1 << 29))) };
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "UI test window is visible"
+    );
+    let stats = stats_enabled();
+    alt(0x49);
+    ensure!(stats != stats_enabled(), "Alt+I");
+    alt(0x49);
+    alt(0x46);
+    ensure!(state(|st| st.saved.is_some()), "Alt+F enter");
+    alt(0x46);
+    ensure!(state(|st| st.saved.is_none()), "Alt+F exit");
+    alt(0x53);
+    ensure!(take_capture(), "Alt+S");
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "window shown during verification"
+    );
+    Ok(())
+}

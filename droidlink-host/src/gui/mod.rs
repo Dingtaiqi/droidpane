@@ -3,12 +3,22 @@
 //! Decodes H.264/HEVC access units via Windows Media Foundation MFT (or
 //! low-latency FFmpeg pipe fallback) and presents NV12 frames directly through
 //! a Direct3D 11 flip-model swapchain (`ID3D11VideoProcessor`).
+#[cfg(any(windows, test))]
+mod color;
+#[cfg(any(windows, test))]
+mod input;
 pub mod layout;
 
 #[cfg(windows)]
+mod bench;
+#[cfg(windows)]
 mod decoder;
 #[cfg(windows)]
+mod native;
+#[cfg(windows)]
 mod renderer;
+#[cfg(windows)]
+mod window;
 
 #[cfg(not(windows))]
 use anyhow::Result;
@@ -29,42 +39,24 @@ mod win {
         Codec, ColorSpace, DecodedFrame, DecoderChoice, PixelFormat, create_decoder,
         generate_demo_nv12,
     };
-    use super::layout::{FrameMailbox, PerfHud, Viewport, percentile};
+    use super::decoder::{DecoderDevice, VideoDecoder};
+    use super::layout::{FrameMailbox, PerfHud, percentile};
     use super::renderer::D3D11Renderer;
+    use super::{
+        input::{self, Feedback, InputQueue},
+        native,
+        window::{self, Window, pump_messages},
+    };
     use crate::{adb::Adb, control, data, mapping::ShmReader, session::Session, video};
     use anyhow::{Context, Result, bail, ensure};
-    use droidlink_proto::gop::Gop;
+    use droidlink_proto::Kind;
     use std::collections::VecDeque;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F11,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-        DestroyWindow, DispatchMessageW, GWL_STYLE, GetSystemMetrics, GetWindowLongW,
-        GetWindowPlacement, HWND_TOP, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-        PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
-        SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_SIZE, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-    };
-    use windows::core::{PCWSTR, w};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use windows::Win32::Foundation::HWND;
 
     enum Mode {
         Live,
@@ -84,6 +76,11 @@ mod win {
         codec: Codec,
         decoder: DecoderChoice,
         vsync: bool,
+        zero_copy: bool,
+        hidden: bool,
+        live_seconds: Option<u32>,
+        ui_test: bool,
+        lab_bars: bool,
         mode: Mode,
     }
 
@@ -100,6 +97,11 @@ mod win {
                 codec: Codec::H264,
                 decoder: DecoderChoice::Auto,
                 vsync: false,
+                zero_copy: true,
+                hidden: false,
+                live_seconds: None,
+                ui_test: false,
+                lab_bars: false,
                 mode: Mode::Live,
             }
         }
@@ -118,9 +120,16 @@ mod win {
   --vsync                Enable DXGI VSync
   --shm NAME             Attach read-only to Local\\DroidLink-* mapping
   --demo [--seconds N]   Animated GPU test window
-  --bench-frames N       End-to-end decoder + D3D11 Flip-Model benchmark
+  --bench                Decode and present 300 test frames
+  --bench-frames N       Set benchmark size (1..10000)
+  --no-dxgi-zero-copy    Use system memory NV12 decoder output
+  --lab-bars             Check the named private display-lab fixture only
+  --hidden               Do not show or activate the window\n  --ui-self-test         Hidden D3D/Win32 rotation, hotkey and memory PNG check
+  --live-seconds N       Stop a live session after 1..600 seconds
 
-Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
+Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
+         Alt+I statistics | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
+         Right back | Middle home | Wheel scroll | Drop files into Download";
 
     impl GuiOpts {
         fn parse(args: &[String]) -> Result<Option<Self>> {
@@ -175,6 +184,25 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
                             DecoderChoice::parse(args.get(i).context("missing --decoder value")?)?;
                     }
                     "--vsync" => o.vsync = true,
+                    "--no-dxgi-zero-copy" => o.zero_copy = false,
+                    "--hidden" => o.hidden = true,
+                    "--lab-bars" => o.lab_bars = true,
+                    "--ui-self-test" => {
+                        o.ui_test = true;
+                        o.hidden = true;
+                        o.mode = Mode::Demo { seconds: Some(1.0) };
+                    }
+                    "--live-seconds" => {
+                        i += 1;
+                        let n = args.get(i).context("missing live duration")?.parse()?;
+                        ensure!((1..=600).contains(&n), "invalid live duration");
+                        o.live_seconds = Some(n);
+                    }
+                    "--bench" => {
+                        if !matches!(o.mode, Mode::Bench { .. }) {
+                            o.mode = Mode::Bench { frames: 300 };
+                        }
+                    }
                     "--shm" => {
                         i += 1;
                         o.mode = Mode::Shm(args.get(i).context("missing --shm value")?.clone());
@@ -201,959 +229,755 @@ Hotkeys: F11 fullscreen | Ctrl+Drag pinch | MouseWheel swipe | Esc exit";
                 }
                 i += 1;
             }
+            ensure!(
+                (64..=8192).contains(&o.width)
+                    && (64..=8192).contains(&o.height)
+                    && (o.width | o.height).is_multiple_of(2)
+                    && (1..=240).contains(&o.fps)
+                    && (64000..=200000000).contains(&o.bps),
+                "invalid dimensions, rate or bitrate"
+            );
+            ensure!(
+                o.live_seconds.is_none() || matches!(o.mode, Mode::Live),
+                "--live-seconds requires live mode"
+            );
+            ensure!(
+                !o.hidden || !matches!(o.mode, Mode::Live) || o.live_seconds.is_some(),
+                "hidden live sessions require a time limit"
+            );
+            ensure!(
+                !o.ui_test || matches!(o.mode, Mode::Demo { .. }),
+                "UI self-test cannot connect to a device"
+            );
+            ensure!(
+                !o.lab_bars
+                    || (o.display > 0
+                        && o.live_seconds.is_some()
+                        && o.hidden
+                        && matches!(o.mode, Mode::Live)),
+                "color lab requires a timed hidden non-default display"
+            );
             Ok(Some(o))
         }
-    }
-
-    struct WindowState {
-        quit: bool,
-        resize: Option<(u32, u32)>,
-        fullscreen: bool,
-        saved_placement: WINDOWPLACEMENT,
-        saved_style: i32,
-        touch_tx: Option<mpsc::SyncSender<data::LiveTouchCmd>>,
-        viewport: Viewport,
-        dev_w: Arc<AtomicU32>,
-        dev_h: Arc<AtomicU32>,
-        dragging: bool,
-        pinch_anchor: Option<(u32, u32)>,
-    }
-
-    impl WindowState {
-        fn new(
-            touch_tx: Option<mpsc::SyncSender<data::LiveTouchCmd>>,
-            dev_w: Arc<AtomicU32>,
-            dev_h: Arc<AtomicU32>,
-        ) -> Self {
-            Self {
-                quit: false,
-                resize: None,
-                fullscreen: false,
-                saved_placement: WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                },
-                saved_style: 0,
-                touch_tx,
-                viewport: Viewport::fit(1, 1, 1, 1),
-                dev_w,
-                dev_h,
-                dragging: false,
-                pinch_anchor: None,
-            }
-        }
-
-        fn send_touch(&self, cmd: data::LiveTouchCmd) {
-            if let Some(tx) = &self.touch_tx {
-                let _ = tx.try_send(cmd);
-            }
-        }
-
-        fn map_cursor(&self, lparam: LPARAM) -> Option<(u32, u32)> {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            self.viewport.map_to_device(
-                x,
-                y,
-                self.dev_w.load(Ordering::Relaxed),
-                self.dev_h.load(Ordering::Relaxed),
-            )
-        }
-
-        fn toggle_fullscreen(&mut self, hwnd: HWND) {
-            unsafe {
-                if !self.fullscreen {
-                    self.saved_style = GetWindowLongW(hwnd, GWL_STYLE);
-                    let _ = GetWindowPlacement(hwnd, &mut self.saved_placement);
-                    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                    let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                    SetWindowLongW(
-                        hwnd,
-                        GWL_STYLE,
-                        self.saved_style & !(WS_OVERLAPPEDWINDOW.0 as i32),
-                    );
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOP),
-                        0,
-                        0,
-                        screen_w,
-                        screen_h,
-                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                    );
-                    self.fullscreen = true;
-                } else {
-                    SetWindowLongW(hwnd, GWL_STYLE, self.saved_style);
-                    let _ = SetWindowPlacement(hwnd, &self.saved_placement);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOZORDER
-                            | SWP_NOOWNERZORDER
-                            | SWP_FRAMECHANGED,
-                    );
-                    self.fullscreen = false;
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static WINDOW_STATE: std::cell::RefCell<Option<WindowState>> = const { std::cell::RefCell::new(None) };
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_CLOSE => {
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.quit = true;
-                    }
-                });
-                let _ = unsafe { DestroyWindow(hwnd) };
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
-                LRESULT(0)
-            }
-            WM_SIZE => {
-                let w = (lparam.0 & 0xFFFF) as u32;
-                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.resize = Some((w, h));
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if vk == VK_F11.0 {
-                            st.toggle_fullscreen(hwnd);
-                        } else if vk == VK_ESCAPE.0 {
-                            if st.fullscreen {
-                                st.toggle_fullscreen(hwnd);
-                            } else {
-                                st.quit = true;
-                            }
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut()
-                        && let Some((x, y)) = st.map_cursor(lparam)
-                    {
-                        unsafe {
-                            SetCapture(hwnd);
-                        }
-                        st.dragging = true;
-                        if ctrl {
-                            st.pinch_anchor = Some((x, y));
-                            let [p0, p1] = Viewport::pinch_pair(
-                                x,
-                                y,
-                                x,
-                                y,
-                                st.dev_w.load(Ordering::Relaxed),
-                                st.dev_h.load(Ordering::Relaxed),
-                            );
-                            st.send_touch(data::LiveTouchCmd::PinchDown { p0, p1 });
-                        } else {
-                            st.pinch_anchor = None;
-                            st.send_touch(data::LiveTouchCmd::Down { x, y });
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut()
-                        && st.dragging
-                        && let Some((x, y)) = st.map_cursor(lparam)
-                    {
-                        if let Some((ax, ay)) = st.pinch_anchor {
-                            let [p0, p1] = Viewport::pinch_pair(
-                                ax,
-                                ay,
-                                x,
-                                y,
-                                st.dev_w.load(Ordering::Relaxed),
-                                st.dev_h.load(Ordering::Relaxed),
-                            );
-                            st.send_touch(data::LiveTouchCmd::PinchMove { p0, p1 });
-                        } else {
-                            st.send_touch(data::LiveTouchCmd::Move { x, y });
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut()
-                        && st.dragging
-                    {
-                        let _ = unsafe { ReleaseCapture() };
-                        st.dragging = false;
-                        let pos = st.map_cursor(lparam).unwrap_or((0, 0));
-                        if let Some((ax, ay)) = st.pinch_anchor.take() {
-                            let [p0, p1] = Viewport::pinch_pair(
-                                ax,
-                                ay,
-                                pos.0,
-                                pos.1,
-                                st.dev_w.load(Ordering::Relaxed),
-                                st.dev_h.load(Ordering::Relaxed),
-                            );
-                            st.send_touch(data::LiveTouchCmd::PinchUp { p0, p1 });
-                        } else {
-                            st.send_touch(data::LiveTouchCmd::Up { x: pos.0, y: pos.1 });
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                WINDOW_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let w = st.dev_w.load(Ordering::Relaxed).max(1);
-                        let h = st.dev_h.load(Ordering::Relaxed).max(1);
-                        let cx = w / 2;
-                        let span = (h / 5).max(80);
-                        let cy = h / 2;
-                        let (y0, y1) = if delta > 0 {
-                            (cy.saturating_sub(span / 2), (cy + span / 2).min(h - 1))
-                        } else {
-                            ((cy + span / 2).min(h - 1), cy.saturating_sub(span / 2))
-                        };
-                        st.send_touch(data::LiveTouchCmd::Swipe {
-                            x0: cx,
-                            y0,
-                            x1: cx,
-                            y1,
-                            ms: 140,
-                        });
-                    }
-                });
-                LRESULT(0)
-            }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
-    }
-
-    fn create_window(title: &str, client_w: u32, client_h: u32) -> Result<HWND> {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        let hinst = unsafe { GetModuleHandleW(None)? };
-        let class_name = w!("DroidPaneWindowClass");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst.into(),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
-            hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
-        }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: client_w.clamp(320, 1920) as i32,
-            bottom: client_h.clamp(240, 1080) as i32,
-        };
-        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
-        unsafe {
-            let _ = AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE(0));
-        }
-        let w_title = wide(title);
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class_name,
-                PCWSTR(w_title.as_ptr()),
-                style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )?
-        };
-        let dark = 1i32;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        Ok(hwnd)
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
-    fn set_title(hwnd: HWND, s: &str) {
-        let w = wide(s);
-        unsafe {
-            let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
-        }
-    }
-
-    fn pump_messages() -> (bool, Option<(u32, u32)>) {
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return (true, None);
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        WINDOW_STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                (st.quit, st.resize.take())
-            } else {
-                (true, None)
-            }
-        })
-    }
-
-    fn initial_window_size(frame_w: u32, frame_h: u32) -> (u32, u32) {
-        let vp = Viewport::fit(1280, 900, frame_w.max(1), frame_h.max(1));
-        (vp.width.max(320), vp.height.max(240))
     }
 
     pub fn run_gui(args: &[String]) -> Result<()> {
         let Some(opts) = GuiOpts::parse(args)? else {
             return Ok(());
         };
-        match opts.mode {
-            Mode::Demo { seconds } => run_demo(&opts, seconds),
-            Mode::Bench { frames } => run_bench(&opts, frames),
-            Mode::Shm(ref name) => run_shm_viewer(&opts, name),
-            Mode::Live => run_live(&opts),
+        match &opts.mode {
+            Mode::Demo { seconds } => demo(&opts, *seconds),
+            Mode::Bench { frames } => {
+                let (w, h) = if opts.hidden {
+                    (opts.width, opts.height)
+                } else {
+                    (opts.width.min(1280), opts.height.min(900))
+                };
+                let win = Window::create("DroidPane • Video benchmark", w, h, opts.hidden, false)?;
+                super::bench::run(
+                    win.0,
+                    opts.decoder,
+                    opts.codec,
+                    opts.width,
+                    opts.height,
+                    *frames,
+                    opts.vsync,
+                    opts.zero_copy,
+                    pump_messages,
+                )
+            }
+            Mode::Live | Mode::Shm(_) => viewer(&opts),
         }
     }
 
-    fn fit_window_to_frame(hwnd: HWND, frame_w: u32, frame_h: u32) {
-        let (cw, ch) = initial_window_size(frame_w, frame_h);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: cw as i32,
-            bottom: ch as i32,
-        };
-        let style = WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
-        unsafe {
-            let _ = AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE(0));
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
+    fn screenshot(renderer: &D3D11Renderer) -> Result<PathBuf> {
+        use std::io::Write;
+        let pixels = renderer.png()?;
+        let path =
+            std::env::current_dir()?.join(format!("DroidPane-{}.png", crate::session::unique()?));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        if let Err(err) = file.write_all(&pixels).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(err.into());
+        }
+        Ok(path)
+    }
+    fn save_request(renderer: &D3D11Renderer) {
+        if window::take_capture() {
+            match screenshot(renderer) {
+                Ok(path) => window::status(format!("Saved {}", path.display())),
+                Err(e) => {
+                    eprintln!("screenshot failed: {e:#}");
+                    window::status("Screenshot failed");
+                }
+            }
         }
     }
 
-    fn run_demo(opts: &GuiOpts, seconds: Option<f64>) -> Result<()> {
-        let (win_w, win_h) = initial_window_size(opts.width, opts.height);
-        let dev_w = Arc::new(AtomicU32::new(opts.width));
-        let dev_h = Arc::new(AtomicU32::new(opts.height));
-        WINDOW_STATE.with(|c| *c.borrow_mut() = Some(WindowState::new(None, dev_w, dev_h)));
-        let hwnd = create_window("droidpane — D3D11 Demo", win_w, win_h)?;
-        let mut renderer = D3D11Renderer::new(hwnd, win_w, win_h, opts.vsync)?;
+    fn demo(opts: &GuiOpts, seconds: Option<f64>) -> Result<()> {
+        let win = Window::create(
+            "DroidPane • D3D11",
+            opts.width,
+            opts.height,
+            opts.hidden,
+            false,
+        )?;
+        let hwnd = win.0;
+        let (w, h) = window::client(hwnd)?;
+        let mut renderer = D3D11Renderer::new(hwnd, w, h, opts.vsync)?;
         let mut hud = PerfHud::new(240);
         let start = Instant::now();
         let mut last_title = start;
         let mut idx = 0u64;
         let mut buf = Vec::new();
-        let mut total_gpu = VecDeque::with_capacity(240);
-
+        let mut samples = VecDeque::with_capacity(240);
         loop {
             let (quit, resize) = pump_messages();
-            if quit {
+            if quit || control::cancelled() {
                 break;
             }
             if let Some((w, h)) = resize {
-                let _ = renderer.resize(w, h);
+                renderer.resize(w, h)?;
             }
-            let t_gen = Instant::now();
-            generate_demo_nv12(opts.width, opts.height, idx, &mut buf);
-            let gen_us = t_gen.elapsed().as_micros() as u64;
+            let (fw, fh) = if opts.ui_test && idx % 2 == 1 {
+                (opts.height, opts.width)
+            } else {
+                (opts.width, opts.height)
+            };
+            if opts.ui_test {
+                let (w, h) = window::fit(hwnd, fw, fh, idx == 0)?;
+                renderer.resize(w, h)?;
+            }
+            let t = Instant::now();
+            generate_demo_nv12(fw, fh, idx, &mut buf);
             let frame = DecodedFrame {
-                width: opts.width,
-                height: opts.height,
-                stride: opts.width,
+                width: fw,
+                height: fh,
+                stride: fw,
+                gpu: None,
                 format: PixelFormat::Nv12,
                 data: std::mem::take(&mut buf),
-                pts_us: idx * 16_667,
-                decode_us: gen_us,
-                color_space: ColorSpace::for_size(opts.width, opts.height),
+                pts_us: idx * 16667,
+                decode_us: t.elapsed().as_micros() as u64,
+                color_space: ColorSpace::default(),
             };
-            let gpu_us = renderer.present_frame(&frame)?;
+            let gpu = renderer.present_frame(&frame)?;
+            window::viewport(renderer.last_viewport(), fw, fh);
+            hud.record(frame.decode_us, gpu);
             buf = frame.data;
-            WINDOW_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.viewport = renderer.last_viewport();
-                }
-            });
-            hud.record(gen_us, gpu_us);
-            if total_gpu.len() == 240 {
-                total_gpu.pop_front();
+            if samples.len() == 240 {
+                samples.pop_front();
             }
-            total_gpu.push_back(gpu_us);
+            samples.push_back(gpu);
+            if opts.ui_test {
+                window::check_hotkeys(hwnd)?;
+                let bytes = renderer.png()?;
+                ensure!(
+                    bytes[16..20] == fw.to_be_bytes() && bytes[20..24] == fh.to_be_bytes(),
+                    "wrong source PNG dimensions"
+                );
+                println!(
+                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S",
+                    bytes.len(),
+                    renderer.path()
+                );
+                if idx == 2 {
+                    break;
+                }
+            } else {
+                save_request(&renderer);
+            }
             idx += 1;
             if last_title.elapsed() >= Duration::from_millis(250) {
-                set_title(
+                window::set_title(
                     hwnd,
-                    &format!(
-                        "droidpane — {} ({}x{})",
-                        hud.title_suffix("synth-nv12", renderer.label(), 0),
-                        opts.width,
-                        opts.height
-                    ),
+                    "DroidPane",
+                    &hud.title_suffix("demo", renderer.label(), 0),
                 );
                 last_title = Instant::now();
             }
-            if let Some(limit) = seconds
-                && start.elapsed().as_secs_f64() >= limit
-            {
+            if seconds.is_some_and(|n| !opts.ui_test && start.elapsed().as_secs_f64() >= n) {
                 break;
             }
         }
-        let elapsed = start.elapsed().as_secs_f64().max(1e-6);
         println!(
-            "demo renderer={} frames={idx} size={}x{} gpu_p50_us={} gpu_p99_us={} fps={:.2}",
+            "demo renderer={} frames={} p50_us={} p99_us={} fps={:.2}",
             renderer.label(),
-            opts.width,
-            opts.height,
-            percentile(&total_gpu, 0.50),
-            percentile(&total_gpu, 0.99),
-            idx as f64 / elapsed
+            hud.total_frames(),
+            percentile(&samples, 0.50),
+            percentile(&samples, 0.99),
+            hud.total_frames() as f64 / start.elapsed().as_secs_f64().max(1e-6)
         );
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
         Ok(())
     }
 
-    fn encode_bench_stream(
-        codec: Codec,
-        width: u32,
-        height: u32,
-        frames: u32,
-    ) -> Result<Vec<Vec<u8>>> {
-        let (candidates, fmt): (&[&str], &str) = match codec {
-            Codec::H264 => (
-                &[
-                    "libx264",
-                    "h264_mf",
-                    "libopenh264",
-                    "h264_nvenc",
-                    "h264_amf",
-                    "h264_qsv",
-                ],
-                "h264",
-            ),
-            Codec::Hevc => (
-                &[
-                    "libx265",
-                    "hevc_mf",
-                    "libkvazaar",
-                    "hevc_nvenc",
-                    "hevc_amf",
-                    "hevc_qsv",
-                ],
-                "hevc",
-            ),
-        };
-        let mut last_err = String::new();
-        for enc in candidates {
-            let mut args = vec![
-                "-hide_banner".to_string(),
-                "-loglevel".to_string(),
-                "error".to_string(),
-                "-f".to_string(),
-                "lavfi".to_string(),
-                "-i".to_string(),
-                format!("testsrc2=size={width}x{height}:rate=60"),
-                "-frames:v".to_string(),
-                frames.to_string(),
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
-                "-c:v".to_string(),
-                (*enc).to_string(),
-                "-g".to_string(),
-                "30".to_string(),
-            ];
-            match *enc {
-                "libx264" => args.extend([
-                    "-preset".to_string(),
-                    "ultrafast".to_string(),
-                    "-tune".to_string(),
-                    "zerolatency".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                ]),
-                "libx265" => args.extend([
-                    "-preset".to_string(),
-                    "ultrafast".to_string(),
-                    "-tune".to_string(),
-                    "zerolatency".to_string(),
-                    "-x265-params".to_string(),
-                    "log-level=error:bframes=0:repeat-headers=1".to_string(),
-                ]),
-                _ => args.extend(["-b:v".to_string(), "8M".to_string()]),
-            }
-            args.extend(["-f".to_string(), fmt.to_string(), "pipe:1".to_string()]);
-            let out = Command::new("ffmpeg")
-                .args(&args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .context("ffmpeg required to synthesize benchmark bitstream")?;
-            if out.status.success() {
-                let aus = split_annex_b_access_units(&out.stdout, codec);
-                if !aus.is_empty() {
-                    eprintln!("bench_encoder={enc} access_units={}", aus.len());
-                    return Ok(aus);
-                }
-            }
-            last_err = format!("{enc}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        bail!("no working ffmpeg {fmt} encoder found (last error: {last_err})")
+    struct Picture {
+        frame: DecodedFrame,
+        source: video::Geometry,
+        generation: u64,
+        origin: Option<Instant>,
+        bytes: u64,
+        decoder: &'static str,
     }
 
-    fn split_annex_b_access_units(data: &[u8], codec: Codec) -> Vec<Vec<u8>> {
-        let mut starts = Vec::new();
-        let mut i = 0;
-        while i + 3 < data.len() {
-            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-            } else if i + 4 < data.len()
-                && data[i] == 0
-                && data[i + 1] == 0
-                && data[i + 2] == 0
-                && data[i + 3] == 1
-            {
-                starts.push((i, i + 4));
-                i += 4;
-            } else {
-                i += 1;
-            }
+    enum Update {
+        Frame(Picture),
+        Reset,
+        Error(String),
+    }
+    type Mailbox = FrameMailbox<Update>;
+
+    struct Decoder {
+        decoder: Option<Box<dyn VideoDecoder>>,
+        choice: DecoderChoice,
+        device: Option<DecoderDevice>,
+        last: Option<(u32, usize)>,
+        source: Option<(Codec, video::Geometry)>,
+        generation: u64,
+        times: VecDeque<(u64, Instant)>,
+        frames: Mailbox,
+    }
+    impl Decoder {
+        fn reset(&mut self) {
+            self.last = None;
+            self.source = None;
+            self.decoder = None;
+            self.times.clear();
+            self.frames.publish(Update::Reset);
+            self.generation = self.generation.wrapping_add(1);
         }
-        let mut aus: Vec<Vec<u8>> = Vec::new();
-        let mut pending = Vec::new();
-        for idx in 0..starts.len() {
-            let (s, hdr_end) = starts[idx];
-            let end = starts.get(idx + 1).map_or(data.len(), |x| x.0);
-            if hdr_end >= end {
-                continue;
+        fn feed(
+            &mut self,
+            mode: (Codec, video::Geometry),
+            first: u32,
+            bytes: &[u8],
+            pts: u64,
+            origin: Option<Instant>,
+            total: u64,
+        ) -> Result<()> {
+            let (codec, source) = mode;
+            if self.source != Some(mode) {
+                self.reset();
+                self.decoder = Some(create_decoder(
+                    self.choice,
+                    codec,
+                    source.width,
+                    source.height,
+                    self.device.clone(),
+                )?);
+                self.source = Some(mode);
+                eprintln!(
+                    "decoder_generation={} decoder={} codec={} coded={}x{} native={}x{} rotation={}",
+                    self.generation,
+                    self.decoder.as_ref().context("decoder")?.name(),
+                    codec.as_str(),
+                    source.width,
+                    source.height,
+                    source.native_width,
+                    source.native_height,
+                    source.rotation * 90
+                );
             }
-            let nal = &data[s..end];
-            let nal_type = match codec {
-                Codec::H264 => data[hdr_end] & 0x1F,
-                Codec::Hevc => (data[hdr_end] >> 1) & 0x3F,
+            let off = match self.last {
+                Some((old, n)) if old == first && bytes.len() >= n => n,
+                _ => 0,
             };
-            let is_vcl = match codec {
-                Codec::H264 => matches!(nal_type, 1 | 5),
-                Codec::Hevc => nal_type <= 31,
-            };
-            pending.extend_from_slice(nal);
-            if is_vcl {
-                aus.push(std::mem::take(&mut pending));
+            if bytes.len() == off {
+                return Ok(());
             }
-        }
-        if !pending.is_empty() && !aus.is_empty() {
-            aus.last_mut().unwrap().extend_from_slice(&pending);
-        }
-        aus
-    }
-
-    fn run_bench(opts: &GuiOpts, target_frames: u32) -> Result<()> {
-        let aus = encode_bench_stream(opts.codec, opts.width, opts.height, target_frames)?;
-        let (win_w, win_h) = initial_window_size(opts.width, opts.height);
-        let dev_w = Arc::new(AtomicU32::new(opts.width));
-        let dev_h = Arc::new(AtomicU32::new(opts.height));
-        WINDOW_STATE.with(|c| *c.borrow_mut() = Some(WindowState::new(None, dev_w, dev_h)));
-        let hwnd = create_window("droidpane — Benchmark", win_w, win_h)?;
-        let mut renderer = D3D11Renderer::new(hwnd, win_w, win_h, opts.vsync)?;
-        let mut decoder = create_decoder(opts.decoder, opts.codec, opts.width, opts.height)?;
-        let dec_name = decoder.name();
-
-        let mut dec_times = VecDeque::with_capacity(target_frames as usize + 16);
-        let mut gpu_times = VecDeque::with_capacity(target_frames as usize + 16);
-        let mut rendered = 0u32;
-        let t_start = Instant::now();
-
-        for (i, au) in aus.iter().enumerate() {
-            let (quit, resize) = pump_messages();
-            if quit {
-                break;
-            }
-            if let Some((w, h)) = resize {
-                let _ = renderer.resize(w, h);
-            }
-            let frames = decoder.push_access_unit(au, (i as u64) * 16_667)?;
-            for f in frames {
-                let gpu_us = renderer.present_frame(&f)?;
-                dec_times.push_back(f.decode_us);
-                gpu_times.push_back(gpu_us);
-                rendered += 1;
-            }
-        }
-        for f in decoder.flush()? {
-            let gpu_us = renderer.present_frame(&f)?;
-            dec_times.push_back(f.decode_us);
-            gpu_times.push_back(gpu_us);
-            rendered += 1;
-        }
-        let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
-        let ren_label = renderer.label();
-        println!(
-            "bench decoder={dec_name} renderer={ren_label} codec={} size={}x{} encoded={} rendered={rendered} decode_p50_us={} decode_p99_us={} gpu_p50_us={} gpu_p99_us={} elapsed_s={elapsed:.4} total_fps={:.2}",
-            opts.codec.as_str(),
-            opts.width,
-            opts.height,
-            aus.len(),
-            percentile(&dec_times, 0.50),
-            percentile(&dec_times, 0.99),
-            percentile(&gpu_times, 0.50),
-            percentile(&gpu_times, 0.99),
-            rendered as f64 / elapsed
-        );
-        ensure!(rendered > 0, "benchmark decoded zero frames");
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        Ok(())
-    }
-
-    fn run_shm_viewer(opts: &GuiOpts, name: &str) -> Result<()> {
-        let reader = ShmReader::open(name)?;
-        let (win_w, win_h) = initial_window_size(opts.width, opts.height);
-        let dev_w = Arc::new(AtomicU32::new(opts.width));
-        let dev_h = Arc::new(AtomicU32::new(opts.height));
-        WINDOW_STATE.with(|c| {
-            *c.borrow_mut() = Some(WindowState::new(
-                None,
-                Arc::clone(&dev_w),
-                Arc::clone(&dev_h),
-            ))
-        });
-        let hwnd = create_window(&format!("droidpane — SHM {name}"), win_w, win_h)?;
-        let mut renderer = D3D11Renderer::new(hwnd, win_w, win_h, opts.vsync)?;
-
-        let mailbox: FrameMailbox<DecodedFrame> = FrameMailbox::new();
-        let mb_tx = mailbox.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_rx = Arc::clone(&stop);
-        let dec_choice = opts.decoder;
-        let def_w = opts.width;
-        let def_h = opts.height;
-        let dec_label_slot = Arc::new(std::sync::Mutex::new("starting".to_string()));
-        let dec_label_tx = Arc::clone(&dec_label_slot);
-
-        let worker = thread::spawn(move || -> Result<()> {
-            let mut decoder: Option<Box<dyn super::decoder::VideoDecoder>> = None;
-            let mut cur_codec = None;
-            let mut last_seq = None;
-            let mut last_first = u32::MAX;
-            let mut last_sent = 0usize;
-            while !stop_rx.load(Ordering::Relaxed) && !control::cancelled() {
-                let Some(snap) = reader.poll_latest(last_seq)? else {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                };
-                last_seq = Some(snap.seq);
-                let w = if snap.width > 0 { snap.width } else { def_w };
-                let h = if snap.height > 0 { snap.height } else { def_h };
-                dev_w.store(w, Ordering::Relaxed);
-                dev_h.store(h, Ordering::Relaxed);
-                let codec = Codec::from_u32(snap.codec);
-                if cur_codec != Some(codec)
-                    || snap.first_seq != last_first
-                    || snap.data.len() < last_sent
-                {
-                    if cur_codec != Some(codec) {
-                        decoder = Some(create_decoder(dec_choice, codec, w, h)?);
-                        cur_codec = Some(codec);
-                        if let Ok(mut g) = dec_label_tx.lock() {
-                            *g = decoder.as_ref().unwrap().name().to_string();
-                        }
-                    }
-                    last_first = snap.first_seq;
-                    last_sent = 0;
+            self.last = Some((first, bytes.len()));
+            if let Some(t) = origin {
+                if self.times.len() == 64 {
+                    self.times.pop_front();
                 }
-                let slice = &snap.data[last_sent..];
-                last_sent = snap.data.len();
-                if let Some(d) = decoder.as_mut() {
-                    for f in d.push_access_unit(slice, snap.pts_us)? {
-                        mb_tx.publish(f);
-                    }
-                }
+                self.times.push_back((pts, t));
+            }
+            let decoder = self.decoder.as_mut().context("missing decoder")?;
+            for frame in decoder.push_access_unit(&bytes[off..], pts)? {
+                let origin = self
+                    .times
+                    .iter()
+                    .position(|(time, _)| *time == frame.pts_us)
+                    .and_then(|i| self.times.remove(i))
+                    .map(|(_, t)| t);
+                self.frames.publish(Update::Frame(Picture {
+                    frame,
+                    source,
+                    generation: self.generation,
+                    origin,
+                    bytes: total,
+                    decoder: decoder.name(),
+                }));
             }
             Ok(())
-        });
+        }
+    }
 
-        let mut hud = PerfHud::new(240);
-        let mut last_title = Instant::now();
-        let mut fitted = false;
-        loop {
-            let (quit, resize) = pump_messages();
-            if quit || control::cancelled() {
-                break;
-            }
-            if let Some((w, h)) = resize {
-                let _ = renderer.resize(w, h);
-            }
-            if let Some(frame) = mailbox.try_take() {
-                if !fitted {
-                    let (cw, ch) = initial_window_size(frame.width, frame.height);
-                    fit_window_to_frame(hwnd, frame.width, frame.height);
-                    let _ = renderer.resize(cw, ch);
-                    fitted = true;
-                }
-                let gpu_us = renderer.present_frame(&frame)?;
-                hud.record(frame.decode_us, gpu_us);
-                WINDOW_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.viewport = renderer.last_viewport();
-                    }
-                });
-            } else {
-                thread::sleep(Duration::from_millis(1));
-            }
-            if last_title.elapsed() >= Duration::from_millis(250) {
-                let dec_lbl = dec_label_slot.lock().map(|g| g.clone()).unwrap_or_default();
-                set_title(
-                    hwnd,
-                    &format!(
-                        "droidpane — {}",
-                        hud.title_suffix(&dec_lbl, renderer.label(), mailbox.dropped())
-                    ),
-                );
-                last_title = Instant::now();
+    struct Workers {
+        stop: Arc<AtomicBool>,
+        jobs: Vec<thread::JoinHandle<()>>,
+    }
+    impl Workers {
+        fn new() -> Self {
+            Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                jobs: vec![],
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        mailbox.close();
-        let _ = worker.join();
-        unsafe {
-            let _ = DestroyWindow(hwnd);
+        fn spawn(&mut self, job: impl FnOnce(Arc<AtomicBool>) + Send + 'static) {
+            let stop = self.stop.clone();
+            self.jobs.push(thread::spawn(move || job(stop)));
+        }
+    }
+    impl Drop for Workers {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // Also interrupt a pending READY or a socket blocked on a long file.
+            crate::interrupt::shutdown();
+            for job in self.jobs.drain(..) {
+                if job.join().is_err() {
+                    eprintln!("GUI worker stopped unexpectedly");
+                }
+            }
+        }
+    }
+    type Transfer = Arc<Mutex<Option<String>>>;
+
+    fn interaction(
+        workers: &mut Workers,
+        pinned: Adb,
+        opts: &GuiOpts,
+        transfer: Transfer,
+    ) -> mpsc::Receiver<Feedback> {
+        let queue = InputQueue::default();
+        let (files_tx, files_rx) = mpsc::sync_channel::<Vec<PathBuf>>(4);
+        let (notice, feedback) = mpsc::sync_channel(16);
+        window::connect(queue.clone(), files_tx);
+        let jar = opts.jar.clone();
+        let display = opts.display;
+        let adb = pinned.clone();
+        let events = notice.clone();
+        workers.spawn(move |stop| {
+            let mut attempt = 0u8;
+            while !stop.load(Ordering::Acquire) && !control::cancelled() {
+                let res = Session::open(&adb, jar.as_deref()).and_then(|mut s| {
+                    attempt = 0;
+                    input::drive(&mut s.io, display, &queue, &stop, |f| {
+                        let _ = events.try_send(f);
+                    })
+                });
+                if stop.load(Ordering::Acquire) || control::cancelled() {
+                    break;
+                }
+                if let Err(e) = res {
+                    eprintln!("control disconnected: {e:#}");
+                }
+                let _ = control::wait(control::backoff(attempt));
+                attempt = attempt.saturating_add(1);
+            }
+        });
+        let jar = opts.jar.clone();
+        workers.spawn(move |stop| {
+            while !stop.load(Ordering::Acquire) && !control::cancelled() {
+                let paths = match files_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(p) => p,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => return,
+                };
+                for path in paths {
+                    if stop.load(Ordering::Acquire) || control::cancelled() {
+                        return;
+                    }
+                    let put = |msg: Option<String>| {
+                        *transfer.lock().unwrap_or_else(|p| p.into_inner()) = msg
+                    };
+                    put(Some("Preparing file…".into()));
+                    let result = (|| -> Result<String> {
+                        let remote = native::upload_name(&path)?;
+                        let meta = path.symlink_metadata()?;
+                        ensure!(meta.is_file() && !meta.is_symlink(), "drop a regular file");
+                        let mut session = Session::open(&pinned, jar.as_deref())?;
+                        session.io.set_read_timeout(None)?;
+                        session.io.set_write_timeout(None)?;
+                        let begin = Instant::now();
+                        data::push(
+                            &mut session.io,
+                            path.to_str().context("non-Unicode file name")?,
+                            &remote,
+                            false,
+                            |p| {
+                                control::active()?;
+                                let pct = 100.0 * (p.done as f64) / (p.total.max(1) as f64);
+                                let rate =
+                                    p.done as f64 / 1e6 / begin.elapsed().as_secs_f64().max(1e-3);
+                                put(Some(format!(
+                                    "{}  {:.1}%  {:.2} MB/s",
+                                    path.file_name().unwrap_or_default().to_string_lossy(),
+                                    pct,
+                                    rate
+                                )));
+                                Ok(())
+                            },
+                        )
+                    })();
+                    put(None);
+                    let note = match result {
+                        Ok(summary) => {
+                            eprintln!("drop_upload {summary}");
+                            "Saved to Android Download"
+                        }
+                        Err(e) => {
+                            eprintln!("drop_upload failed: {e:#}");
+                            "Upload failed, check access or duplicate name"
+                        }
+                    };
+                    let _ = notice.try_send(Feedback::Status(note));
+                }
+            }
+        });
+        feedback
+    }
+    fn shm(decoder: &mut Decoder, reader: ShmReader, stop: &AtomicBool) -> Result<()> {
+        let mut last_seq = None;
+        let mut count = 0;
+        while !stop.load(Ordering::Acquire) && !control::cancelled() {
+            let Some(snap) = reader.poll_latest(last_seq)? else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            last_seq = Some(snap.seq);
+            let g = video::Geometry {
+                native_width: snap.native_width,
+                native_height: snap.native_height,
+                rotation: snap.rotation,
+                width: snap.width,
+                height: snap.height,
+            };
+            let n = match decoder.last {
+                Some((first, n)) if first == snap.first_seq => snap.data.len().saturating_sub(n),
+                _ => snap.data.len(),
+            };
+            count += n as u64;
+            decoder.feed(
+                (Codec::from_u32(snap.codec), g),
+                snap.first_seq,
+                &snap.data,
+                snap.pts_us,
+                None,
+                count,
+            )?;
         }
         Ok(())
     }
 
-    fn run_live(opts: &GuiOpts) -> Result<()> {
-        let pinned = opts.adb.pinned()?;
-        let (win_w, win_h) = initial_window_size(opts.width, opts.height);
-        let dev_w = Arc::new(AtomicU32::new(opts.width));
-        let dev_h = Arc::new(AtomicU32::new(opts.height));
-        let (touch_tx, touch_rx) = mpsc::sync_channel::<data::LiveTouchCmd>(128);
-        WINDOW_STATE.with(|c| {
-            *c.borrow_mut() = Some(WindowState::new(
-                Some(touch_tx),
-                Arc::clone(&dev_w),
-                Arc::clone(&dev_h),
-            ));
-        });
-        let hwnd = create_window(
-            &format!("droidpane — display {}", opts.display),
-            win_w,
-            win_h,
-        )?;
-        let mut renderer = D3D11Renderer::new(hwnd, win_w, win_h, opts.vsync)?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let mailbox: FrameMailbox<DecodedFrame> = FrameMailbox::new();
-
-        let touch_adb = pinned.clone();
-        let touch_jar = opts.jar.clone();
-        let touch_display = opts.display;
-        let touch_stop = Arc::clone(&stop);
-        let touch_worker = thread::spawn(move || {
-            let mut attempt = 0u8;
-            while !touch_stop.load(Ordering::Relaxed) && !control::cancelled() {
-                match Session::open(&touch_adb, touch_jar.as_deref()) {
-                    Ok(mut s) => {
-                        attempt = 0;
-                        if let Err(e) =
-                            data::run_live_touch(&mut s.io, touch_display, &touch_rx, &touch_stop)
-                            && !touch_stop.load(Ordering::Relaxed)
-                        {
-                            eprintln!("live-touch disconnected: {e:#}");
-                        }
-                    }
-                    Err(e) => {
-                        if !touch_stop.load(Ordering::Relaxed) {
-                            eprintln!("live-touch open failed: {e:#}");
-                        }
-                        let delay = control::backoff(attempt);
-                        attempt = attempt.saturating_add(1);
-                        let _ = control::wait(delay);
-                    }
-                }
-            }
-        });
-
-        let vid_adb = pinned.clone();
-        let vid_jar = opts.jar.clone();
-        let vid_cfg = video::Config {
-            display: opts.display,
-            width: opts.width,
-            height: opts.height,
-            fps: opts.fps,
-            bps: opts.bps,
-            seconds: 0,
-            codec: u32::from(opts.codec == Codec::Hevc),
-        };
-        let dec_choice = opts.decoder;
-        let codec = opts.codec;
-        let vid_stop = Arc::clone(&stop);
-        let mb_tx = mailbox.clone();
-        let dec_label_slot = Arc::new(std::sync::Mutex::new("connecting".to_string()));
-        let dec_label_tx = Arc::clone(&dec_label_slot);
-        let video_worker = thread::spawn(move || {
-            let mut attempt = 0u8;
-            while !vid_stop.load(Ordering::Relaxed) && !control::cancelled() {
-                let res = Session::open(&vid_adb, vid_jar.as_deref()).and_then(|mut s| {
-                    let mut decoder =
-                        create_decoder(dec_choice, codec, vid_cfg.width, vid_cfg.height)?;
-                    if let Ok(mut g) = dec_label_tx.lock() {
-                        *g = decoder.name().to_string();
-                    }
-                    let mut last_sent = 0usize;
-                    let mut last_first = u32::MAX;
-                    video::stream(
-                        &mut s.io,
-                        vid_cfg,
-                        s.rtt_us,
-                        attempt,
-                        |h, mode, gop: Option<&Gop>| {
-                            if vid_stop.load(Ordering::Relaxed) {
-                                return Ok(true);
+    fn stream(
+        dec: &mut Decoder,
+        adb: &Adb,
+        jar: Option<&str>,
+        cfg: video::Config,
+        stop: &AtomicBool,
+    ) {
+        let mut tries = 0u8;
+        let mut retry_delay = 0u8;
+        while !stop.load(Ordering::Acquire) && !control::cancelled() {
+            let res = Session::open(adb, jar).and_then(|mut session| {
+                video::stream_timed(
+                    &mut session.io,
+                    cfg,
+                    session.rtt_us,
+                    tries,
+                    |h, mode, gop, origin, total| {
+                        ensure!(!stop.load(Ordering::Acquire), "session stopped");
+                        let Some(g) = gop else {
+                            if matches!(h.kind, Kind::Display | Kind::VideoConfig) {
+                                dec.reset();
+                            } else {
+                                dec.last = None;
                             }
-                            let Some(g) = gop else {
-                                last_sent = 0;
-                                last_first = u32::MAX;
-                                return Ok(true);
-                            };
-                            if mode.width > 0 && mode.height > 0 {
-                                dev_w.store(mode.width, Ordering::Relaxed);
-                                dev_h.store(mode.height, Ordering::Relaxed);
-                            }
-                            let bytes = g.bytes();
-                            if g.first_seq() != last_first || bytes.len() < last_sent {
-                                last_sent = 0;
-                                last_first = g.first_seq();
-                            }
-                            let chunk = &bytes[last_sent..];
-                            last_sent = bytes.len();
-                            for f in decoder.push_access_unit(chunk, h.pts_us)? {
-                                mb_tx.publish(f);
-                            }
-                            Ok(true)
-                        },
-                    )
-                });
-                if let Err(e) = res
-                    && !vid_stop.load(Ordering::Relaxed)
-                    && !control::cancelled()
-                {
-                    eprintln!("video disconnected: {e:#}");
-                    let delay = control::backoff(attempt);
-                    attempt = attempt.saturating_add(1);
-                    let _ = control::wait(delay);
-                }
-            }
-        });
-
-        let mut hud = PerfHud::new(240);
-        let mut last_title = Instant::now();
-        let mut fitted = false;
-        loop {
-            let (quit, resize) = pump_messages();
-            if quit || control::cancelled() {
+                            return Ok(true);
+                        };
+                        dec.feed(
+                            (Codec::from_u32(cfg.codec), mode),
+                            g.first_seq(),
+                            g.bytes(),
+                            h.pts_us,
+                            origin,
+                            total,
+                        )?;
+                        retry_delay = 0;
+                        Ok(true)
+                    },
+                )
+            });
+            if stop.load(Ordering::Acquire) || control::cancelled() {
                 break;
             }
-            if let Some((w, h)) = resize {
-                let _ = renderer.resize(w, h);
+            dec.reset();
+            if let Err(e) = res {
+                eprintln!("video disconnected: {e:#}");
             }
-            if let Some(frame) = mailbox.try_take() {
-                if !fitted {
-                    let (cw, ch) = initial_window_size(frame.width, frame.height);
-                    fit_window_to_frame(hwnd, frame.width, frame.height);
-                    let _ = renderer.resize(cw, ch);
-                    fitted = true;
-                }
-                let gpu_us = renderer.present_frame(&frame)?;
-                hud.record(frame.decode_us, gpu_us);
-                WINDOW_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.viewport = renderer.last_viewport();
+            let delay = control::backoff(retry_delay);
+            tries = tries.saturating_add(1);
+            eprintln!("video retry={tries} delay_ms={}", delay.as_millis());
+            retry_delay = retry_delay.saturating_add(1);
+            if control::wait(delay).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn feedback(hwnd: HWND, rx: &mpsc::Receiver<Feedback>) {
+        for item in rx.try_iter() {
+            match item {
+                Feedback::Status(msg) => window::status(msg),
+                Feedback::Copied(version, text) => {
+                    match native::write_clipboard(hwnd, version, &text) {
+                        Ok(()) => window::status("Copied from Android"),
+                        Err(_) => window::status("Clipboard busy or changed, copy skipped"),
                     }
-                });
-            } else {
-                thread::sleep(Duration::from_millis(1));
+                }
             }
-            if last_title.elapsed() >= Duration::from_millis(250) {
-                let dec_lbl = dec_label_slot.lock().map(|g| g.clone()).unwrap_or_default();
-                set_title(
-                    hwnd,
-                    &format!(
-                        "droidpane — display {} | {}",
-                        opts.display,
-                        hud.title_suffix(&dec_lbl, renderer.label(), mailbox.dropped())
-                    ),
-                );
+        }
+    }
+    fn viewer(opts: &GuiOpts) -> Result<()> {
+        let live = matches!(opts.mode, Mode::Live);
+        let pinned = live.then(|| opts.adb.pinned()).transpose()?;
+        if opts.lab_bars {
+            let devices = pinned.as_ref().context("lab device")?.displays()?;
+            ensure!(
+                devices.lines().any(|line| line.contains("DroidPaneLab-dl-")
+                    && line.contains(&format!("displayId {},", opts.display))),
+                "expected a private DroidPane lab display"
+            );
+        }
+        let win = Window::create("DroidPane", opts.width, opts.height, opts.hidden, live)?;
+        let hwnd = win.0;
+        let (w, h) = window::client(hwnd)?;
+        let mut renderer = D3D11Renderer::new(hwnd, w, h, opts.vsync)?;
+        let frames = Mailbox::new();
+        let device = renderer.decoder_device(opts.zero_copy);
+        let choice = opts.decoder;
+        let output = frames.clone();
+        // Construct and destroy the MF/COM state on a single worker.
+        let make_decoder = move || Decoder {
+            decoder: None,
+            choice,
+            device,
+            source: None,
+            generation: 0,
+            last: None,
+            times: VecDeque::new(),
+            frames: output,
+        };
+        let mut workers = Workers::new();
+        let transfer = Transfer::default();
+        let events = if let Some(adb) = pinned {
+            let cfg = video::Config {
+                display: opts.display,
+                width: opts.width,
+                height: opts.height,
+                fps: opts.fps,
+                bps: opts.bps,
+                seconds: 0,
+                codec: u32::from(opts.codec == Codec::Hevc),
+            };
+            let events = interaction(&mut workers, adb.clone(), opts, transfer.clone());
+            let jar = opts.jar.clone();
+            workers
+                .spawn(move |stop| stream(&mut make_decoder(), &adb, jar.as_deref(), cfg, &stop));
+            Some(events)
+        } else if let Mode::Shm(name) = &opts.mode {
+            let reader = ShmReader::open(name)?;
+            workers.spawn(move |stop| {
+                let mut decoder = make_decoder();
+                if let Err(e) = shm(&mut decoder, reader, &stop) {
+                    decoder.frames.publish(Update::Error(e.to_string()));
+                }
+            });
+            None
+        } else {
+            unreachable!()
+        };
+        let base = if live {
+            format!("DroidPane  ·  Display {}", opts.display)
+        } else {
+            "DroidPane  ·  SHM".to_owned()
+        };
+        let mut hud = PerfHud::new(240);
+        let start = Instant::now();
+        let mut last_title = start;
+        let mut recent = VecDeque::with_capacity(240);
+        let mut bytes = 0u64;
+        let mut sample = (start, 0u64);
+        let mut mbps = 0.0;
+        let mut label = "connecting";
+        let mut active = None;
+        let mut generations = 0u32;
+        let mut probes = 0u32;
+        let mut bad_colors = 0u32;
+        let mut sample_at = None;
+        let mut first = true;
+        let mut direct = 0u64;
+        let mut uploaded = 0u64;
+        let mut bgra = 0u64;
+        loop {
+            let (quit, resize) = pump_messages();
+            if quit
+                || control::cancelled()
+                || opts
+                    .live_seconds
+                    .is_some_and(|limit| start.elapsed() >= Duration::from_secs(u64::from(limit)))
+            {
+                break;
+            }
+            if let Some(rx) = &events {
+                feedback(hwnd, rx);
+            }
+            if let Some((w, h)) = resize {
+                renderer.resize(w, h)?;
+            }
+            match frames.wait_take(Duration::from_millis(5)) {
+                Some(Update::Error(msg)) => bail!("frame reader: {msg}"),
+                Some(Update::Reset) => {
+                    window::invalidate();
+                    active = None;
+                }
+                Some(Update::Frame(p)) => {
+                    let new = active != Some(p.generation);
+                    if new {
+                        window::invalidate();
+                        let (w, h) = window::fit(hwnd, p.frame.width, p.frame.height, first)?;
+                        renderer.resize(w, h)?;
+                        active = Some(p.generation);
+                        first = false;
+                        generations += 1;
+                        if opts.lab_bars {
+                            sample_at = Some(Instant::now() + Duration::from_millis(450));
+                        }
+                    }
+                    if sample_at.is_some_and(|t| Instant::now() >= t) {
+                        let err = super::bench::probe(&mut renderer, &p.frame)?;
+                        bad_colors +=
+                            u32::from(err > 12 || p.frame.color_space != ColorSpace::default());
+                        probes += 1;
+                        println!(
+                            "lab_color generation={generations} max_error={err} rotation={} size={}x{}",
+                            p.source.rotation * 90,
+                            p.frame.width,
+                            p.frame.height
+                        );
+                        let png = renderer.png()?;
+                        ensure!(
+                            png[16..20] == p.frame.width.to_be_bytes()
+                                && png[20..24] == p.frame.height.to_be_bytes(),
+                            "unexpected captured frame size"
+                        );
+                        println!(
+                            "lab_png generation={generations} bytes={} in_memory=true",
+                            png.len()
+                        );
+                        sample_at = None;
+                    }
+                    let t = renderer.present_frame(&p.frame)?;
+                    window::viewport(
+                        renderer.last_viewport(),
+                        p.source.native_width,
+                        p.source.native_height,
+                    );
+                    if new {
+                        eprintln!(
+                            "present_generation={generations} path={} coded={}x{} touch={}x{} rotation={} viewport={}x{}",
+                            renderer.path(),
+                            p.frame.width,
+                            p.frame.height,
+                            p.source.native_width,
+                            p.source.native_height,
+                            p.source.rotation * 90,
+                            renderer.last_viewport().width,
+                            renderer.last_viewport().height
+                        );
+                    }
+                    match renderer.path() {
+                        "dxgi-zero-copy" => direct += 1,
+                        "cpu-upload" => uploaded += 1,
+                        _ => bgra += 1,
+                    }
+                    hud.record(p.frame.decode_us, t);
+                    label = p.decoder;
+                    if let Some(origin) = p.origin {
+                        if recent.len() == 240 {
+                            recent.pop_front();
+                        }
+                        recent.push_back(origin.elapsed().as_micros() as u64);
+                    }
+                    bytes = p.bytes;
+                }
+                None => {}
+            }
+            if active.is_some() {
+                save_request(&renderer);
+            } else if window::take_capture() {
+                window::status("Waiting for the next frame");
+            }
+            if last_title.elapsed() >= Duration::from_millis(200) {
+                if sample.0.elapsed() >= Duration::from_millis(500) {
+                    mbps = 8e-6 * (bytes.saturating_sub(sample.1)) as f64
+                        / sample.0.elapsed().as_secs_f64();
+                    sample = (Instant::now(), bytes);
+                }
+                let latency = if recent.is_empty() {
+                    "n/a".into()
+                } else {
+                    format!("{:.1} ms", percentile(&recent, 0.50) as f64 / 1000.0)
+                };
+                let detail = if active.is_none() {
+                    "Waiting for display".into()
+                } else {
+                    format!(
+                        "{:.1} FPS · {:.2} Mbit/s · {label}/{} · E2E {latency} · {} dropped",
+                        hud.fps(),
+                        mbps,
+                        renderer.path(),
+                        frames.dropped()
+                    )
+                };
+                let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(text) = progress {
+                    window::set_title(hwnd, &format!("{base} · {text}"), "");
+                } else {
+                    window::set_title(hwnd, &base, &detail);
+                }
                 last_title = Instant::now();
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        mailbox.close();
-        let _ = video_worker.join();
-        let _ = touch_worker.join();
-        unsafe {
-            let _ = DestroyWindow(hwnd);
+        frames.close();
+        let elapsed = start.elapsed().as_secs_f64();
+        drop(workers);
+        println!(
+            "viewer frames={} generations={generations} seconds={elapsed:.3} fps={:.3} direct={direct} upload={uploaded} bgra={bgra} dropped={} decoder={label} path={} e2e_samples={} e2e_p50_us={} e2e_p95_us={} e2e_p99_us={}",
+            hud.total_frames(),
+            hud.total_frames() as f64 / elapsed.max(1e-6),
+            frames.dropped(),
+            renderer.path(),
+            recent.len(),
+            percentile(&recent, 0.50),
+            percentile(&recent, 0.95),
+            percentile(&recent, 0.99)
+        );
+        if opts.lab_bars {
+            println!(
+                "lab_result generations={generations} probes={probes} bad_colors={bad_colors}"
+            );
+            ensure!(probes > 0 && bad_colors == 0, "lab color mismatch");
         }
+        ensure!(
+            opts.live_seconds.is_none() || hud.total_frames() > 0,
+            "no presented video frame"
+        );
         Ok(())
     }
 }

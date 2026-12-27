@@ -4,6 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+pub fn shutdown() {
+    STOP.store(true, Ordering::Release);
+}
+
 pub fn requested() -> bool {
     STOP.load(Ordering::Relaxed)
 }

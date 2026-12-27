@@ -87,18 +87,64 @@ impl Viewport {
         } else {
             (dx, dy)
         };
-        let p0 = (
-            (ax + ox).clamp(0, max_x) as u32,
-            (ay + oy).clamp(0, max_y) as u32,
-        );
-        let p1 = (
-            (ax - ox).clamp(0, max_x) as u32,
-            (ay - oy).clamp(0, max_y) as u32,
-        );
+        // Both fingers must hit the same edge at the same time. Clamping
+        // them independently would drag the zoom centre toward the screen.
+        let sym = |v: i64, anchor: i64, max: i64| {
+            let limit = anchor.min(max - anchor).max(0);
+            v.clamp(-limit, limit)
+        };
+        let mut ox = sym(ox, ax, max_x);
+        let mut oy = sym(oy, ay, max_y);
+        if ox == 0 && oy == 0 {
+            if ax > 0 && ax < max_x {
+                ox = 1;
+            } else {
+                oy = sym(40, ay, max_y);
+            }
+        }
+        let p0 = ((ax + ox) as u32, (ay + oy) as u32);
+        let p1 = ((ax - ox) as u32, (ay - oy) as u32);
         [p0, p1]
     }
 }
 
+/// Signed coordinates support monitors to the left of the primary screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Bounds {
+    pub fn place(self, work: Self, size: (i32, i32), edge: i32, initial: bool) -> Self {
+        fn axis(
+            start: i32,
+            len: i32,
+            low: i32,
+            room: i32,
+            size: i32,
+            edge: i32,
+            initial: bool,
+        ) -> (i32, i32) {
+            let n = size.clamp(1, room.max(1));
+            let end = low + room;
+            let x = if initial {
+                low + (room - n) / 2
+            } else if (start - low).abs() <= edge {
+                low
+            } else if (end - start - len).abs() <= edge {
+                end - n
+            } else {
+                start + (len - n) / 2
+            };
+            (x.clamp(low, (end - n).max(low)), n)
+        }
+        let (x, w) = axis(self.x, self.w, work.x, work.w, size.0, edge, initial);
+        let (y, h) = axis(self.y, self.h, work.y, work.h, size.1, edge, initial);
+        Self { x, y, w, h }
+    }
+}
 struct MailboxState<T> {
     slot: Option<T>,
     dropped: u64,
@@ -153,6 +199,7 @@ impl<T> FrameMailbox<T> {
         replaced
     }
 
+    #[cfg(test)]
     pub fn try_take(&self) -> Option<T> {
         let (lock, _) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,10 +359,37 @@ mod tests {
         assert_eq!(p0, (600, 450));
         assert_eq!(p1, (400, 550));
         let [q0, q1] = Viewport::pinch_pair(10, 10, 50, 50, 100, 100);
-        assert_eq!(q0, (50, 50));
+        assert_eq!(q0, (20, 20));
         assert_eq!(q1, (0, 0));
     }
 
+    #[test]
+    fn centred_and_docked_turns_stay_inside_the_active_work_area() {
+        let work = Bounds {
+            x: -1920,
+            y: -100,
+            w: 1920,
+            h: 1040,
+        };
+        let mut old = work.place(work, (400, 900), 12, true);
+        assert_eq!((old.x, old.y), (-1160, -30));
+        let turned = old.place(work, (900, 400), 12, false);
+        assert_eq!((turned.x, turned.y), (-1410, 220));
+        old.x = -404;
+        let docked = old.place(work, (900, 400), 12, false);
+        assert_eq!(docked.x, -900);
+        assert_eq!(docked.place(work, (2000, 2000), 12, false), work);
+    }
+    #[test]
+    fn both_pinch_points_are_symmetric_near_every_edge() {
+        for x in [1, 10, 500, 719] {
+            for y in [0, 2, 720, 1279] {
+                let [a, b] = Viewport::pinch_pair(x, y, 680, 1085, 720, 1280);
+                assert_eq!((a.0 + b.0, a.1 + b.1), (2 * x, 2 * y));
+                assert!(a.0 < 720 && b.0 < 720 && a.1 < 1280 && b.1 < 1280);
+            }
+        }
+    }
     #[test]
     fn frame_mailbox_overwrites_stale_frames() {
         let mb = FrameMailbox::new();

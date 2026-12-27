@@ -151,7 +151,7 @@ fn cpu_ticks() -> Result<u64> {
     Ok(ft(kernel) + ft(user))
 }
 
-fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
+pub(super) fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Result<u8> {
     let (pixels, nv12) = renderer.probe_frame(frame)?;
     let (src_w, src_h) = (frame.width as usize, frame.height as usize);
     let mut decoded = Vec::new();

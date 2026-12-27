@@ -1,9 +1,7 @@
 //! Explicit snapshot and benchmark probes. No readback runs on the normal DXGI path.
 use super::decoder::{ColorSpace, GpuSurface, nv12_to_bgra};
 use anyhow::{Context, Result, ensure};
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
@@ -14,7 +12,9 @@ use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::PCWSTR;
+use windows::Win32::System::Com::{
+    STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
+};
 
 pub(super) enum Source {
     Decoder(GpuSurface),
@@ -30,18 +30,18 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn save(&self, path: &Path, context: &ID3D11DeviceContext, scratch: &[u8]) -> Result<()> {
+    pub fn png(&self, context: &ID3D11DeviceContext, scratch: &[u8]) -> Result<Vec<u8>> {
         let (width, height) = (self.width, self.height);
         // The source survives flip-discard and window resizes. Save native pixels,
         // never the scaled desktop, title bar or the margins around the picture.
         let nv12 = match &self.source {
             Source::Decoder(gpu) => read_surface(context, gpu, width, height)?,
             Source::Uploaded(texture) => read_pixels(context, texture, 0, 0, 0, width, height)?,
-            Source::Bgra => return write_png(path, width, height, scratch),
+            Source::Bgra => return encode_png(width, height, scratch),
         };
         let mut pixels = Vec::new();
         nv12_to_bgra(&nv12, width, height, width, self.color, &mut pixels);
-        write_png(path, width, height, &pixels)
+        encode_png(width, height, &pixels)
     }
 }
 
@@ -125,17 +125,15 @@ pub(super) fn read_pixels(
     Ok(pixels)
 }
 
-fn write_png(path: &Path, width: u32, height: u32, bytes: &[u8]) -> Result<()> {
+fn encode_png(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         bytes.len() == width as usize * height as usize * 4,
         "invalid BGRA snapshot"
     );
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = wic.CreateStream()?;
-        stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
         let mut frame = None;
@@ -153,6 +151,25 @@ fn write_png(path: &Path, width: u32, height: u32, bytes: &[u8]) -> Result<()> {
         frame.WritePixels(height, width * 4, bytes)?;
         frame.Commit()?;
         encoder.Commit()?;
+        drop(frame);
+        drop(encoder);
+        let mut st = STATSTG::default();
+        stream.Stat(&mut st, STATFLAG_NONAME)?;
+        let size = u32::try_from(st.cbSize)?;
+        ensure!(
+            (33..=512 << 20).contains(&size),
+            "invalid encoded image length"
+        );
+        let mut out = vec![0u8; size as usize];
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut got = 0;
+        stream
+            .Read(out.as_mut_ptr().cast(), size, Some(&mut got))
+            .ok()?;
+        ensure!(
+            got == size && out.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "short PNG read"
+        );
+        Ok(out)
     }
-    Ok(())
 }

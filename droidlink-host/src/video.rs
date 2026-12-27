@@ -174,9 +174,11 @@ fn verify_config(data: &[u8], codec: u32, mode: Geometry) -> Result<()> {
     ensure!(
         data.len() == 24
             && data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .zip(expected)
-                .all(|(a, b)| a == b.to_be_bytes()),
+                .all(|(a, b)| a == &b.to_be_bytes()),
         "encoder/display configuration mismatch"
     );
     Ok(())

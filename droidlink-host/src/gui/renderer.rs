@@ -11,7 +11,6 @@ use anyhow::{Context, Result, ensure};
 use capture::{Snapshot, Source};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
@@ -266,13 +265,12 @@ impl D3D11Renderer {
     pub fn path(&self) -> &'static str {
         self.path
     }
-    pub fn save_png(&self, path: &Path) -> Result<()> {
+    pub fn png(&self) -> Result<Vec<u8>> {
         let last = self
             .last
             .as_ref()
             .context("no displayed frame to capture")?;
-        last.save(
-            path,
+        last.png(
             &self.context,
             self.bgra.as_ref().map_or(&[], |b| b.scratch.as_slice()),
         )
