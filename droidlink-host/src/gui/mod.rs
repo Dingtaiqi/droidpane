@@ -720,7 +720,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         frame: DecodedFrame,
         source: video::Geometry,
         generation: u64,
-        origin: Option<Instant>,
+        timing: video::FrameTime,
         bytes: u64,
         decoder: &'static str,
     }
@@ -742,7 +742,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         last: Option<(u32, usize)>,
         source: Option<(Codec, video::Geometry)>,
         generation: u64,
-        times: VecDeque<(u64, Instant)>,
+        times: video::FrameTimes,
         frames: Mailbox,
     }
     impl Decoder {
@@ -759,7 +759,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             first: u32,
             bytes: &[u8],
             pts: u64,
-            origin: Option<Instant>,
+            timing: video::FrameTime,
             total: u64,
         ) -> Result<()> {
             let (codec, source) = mode;
@@ -794,27 +794,19 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 return Ok(());
             }
             self.last = Some((first, bytes.len()));
-            if let Some(t) = origin {
-                if self.times.len() == 64 {
-                    self.times.pop_front();
-                }
-                self.times.push_back((pts, t));
-            }
+            self.times.push(pts, timing);
             let decoder = self.decoder.as_mut().context("missing decoder")?;
             for frame in decoder.push_access_unit(&bytes[off..], pts)? {
-                let origin = self
+                let timing = self
                     .times
-                    .iter()
-                    .position(|(time, _)| *time == frame.pts_us)
-                    .and_then(|i| self.times.remove(i))
-                    .map(|(_, t)| t);
+                    .take(frame.pts_us, decoder.name().starts_with("ffmpeg-"));
                 submit_frame(
                     &self.frames,
                     Update::Frame(Picture {
                         frame,
                         source,
                         generation: self.generation,
-                        origin,
+                        timing,
                         bytes: total,
                         decoder: decoder.name(),
                     }),
@@ -984,7 +976,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 snap.first_seq,
                 &snap.data,
                 snap.pts_us,
-                None,
+                video::FrameTime::default(),
                 count,
             )?;
         }
@@ -1015,7 +1007,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         adaptive,
                         overwrites: Some(&|| frames.dropped()),
                     },
-                    |h, mode, gop, origin, total| {
+                    |h, mode, gop, timing, total| {
                         ensure!(!stop.load(Ordering::Acquire), "session stopped");
                         let Some(g) = gop else {
                             if matches!(h.kind, Kind::Display | Kind::VideoConfig) {
@@ -1030,7 +1022,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                             g.first_seq(),
                             g.bytes(),
                             h.pts_us,
-                            origin,
+                            timing,
                             total,
                         )?;
                         retry_delay = 0;
@@ -1121,7 +1113,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             source: None,
             generation: 0,
             last: None,
-            times: VecDeque::new(),
+            times: video::FrameTimes::default(),
             frames: output,
         };
         let mut workers = Workers::new();
@@ -1278,8 +1270,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     group.presented(index);
                     if let Some(player) = &opts.media.speaker
                         && group.reference(index)
+                        && p.timing.media_us != 0
                     {
-                        player.present(p.frame.pts_us);
+                        player.present(p.timing.media_us);
                     }
                     let now = Instant::now();
                     if let Some(last) = last_present {
@@ -1321,7 +1314,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                     hud.record(p.frame.decode_us, t);
                     label = p.decoder;
-                    if let Some(origin) = p.origin {
+                    if let Some(origin) = p.timing.origin {
                         if recent.len() == 240 {
                             recent.pop_front();
                         }
