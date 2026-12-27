@@ -292,6 +292,9 @@ fn attach_manager(mft: &IMFTransform, device: &DecoderDevice) -> Result<IMFDXGID
 /// Release pinned output samples, transform and manager before MFShutdown.
 struct MfDecoder {
     pinned: Vec<(Weak<()>, IMFSample)>,
+    // Some drivers defer checking the codec profile until the first SPS.
+    // Keep compressed sample references only until the first successful output.
+    startup: Option<(Vec<IMFSample>, usize)>,
     mft: IMFTransform,
     _manager: Option<IMFDXGIDeviceManager>,
     device: Option<DecoderDevice>,
@@ -336,6 +339,7 @@ impl MfDecoder {
         let mut dec = Self {
             _guard: guard,
             pinned: Vec::new(),
+            startup: device.as_ref().map(|_| (Vec::new(), 0)),
             _manager: manager,
             device,
             requested: (width, height),
@@ -503,7 +507,28 @@ impl MfDecoder {
         })
     }
 
+    fn submit(&mut self, sample: &IMFSample, start: Instant) -> Result<Vec<DecodedFrame>> {
+        let mut out = Vec::new();
+        let mut submitted = false;
+        for _ in 0..4 {
+            match unsafe { self.mft.ProcessInput(0, sample, 0) } {
+                Ok(()) => {
+                    submitted = true;
+                    break;
+                }
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    self.drain_outputs(start, &mut out)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(submitted, "MFT rejected input buffer");
+        self.drain_outputs(start, &mut out)?;
+        Ok(out)
+    }
+
     fn drain_outputs(&mut self, start: Instant, out: &mut Vec<DecodedFrame>) -> Result<()> {
+        let mut changes = 0;
         loop {
             self.pinned.retain(|(lease, _)| lease.strong_count() != 0);
             let sample = if self.provides_samples {
@@ -540,6 +565,8 @@ impl MfDecoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    changes += 1;
+                    ensure!(changes <= 8, "MFT repeated stream changes without output");
                     self.configure_nv12_output()?;
                     continue;
                 }
@@ -575,23 +602,43 @@ impl VideoDecoder for MfDecoder {
             sample.SetSampleTime(i64::try_from(pts_us).unwrap_or(i64::MAX).saturating_mul(10))?;
             sample.SetSampleDuration(166_667)?;
         }
-        let mut out = Vec::new();
-        let mut submitted = false;
-        for _ in 0..4 {
-            match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
-                Ok(()) => {
-                    submitted = true;
-                    break;
-                }
-                Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                    self.drain_outputs(start, &mut out)?;
-                }
-                Err(e) => return Err(e.into()),
+        if let Some((samples, bytes)) = &mut self.startup {
+            *bytes += data.len();
+            if samples.len() < 32 && *bytes <= droidlink_proto::gop::CAPACITY {
+                samples.push(sample.clone());
+            } else {
+                self.startup = None;
             }
         }
-        ensure!(submitted, "MFT rejected input buffer");
-        self.drain_outputs(start, &mut out)?;
-        Ok(out)
+        match self.submit(&sample, start) {
+            Ok(frames) => {
+                if !frames.is_empty() {
+                    self.startup = None;
+                }
+                Ok(frames)
+            }
+            Err(error) => {
+                let Some(device) = &self.device else {
+                    return Err(error);
+                };
+                let Some((samples, _)) = self.startup.take() else {
+                    return Err(error);
+                };
+                device.disable(&error);
+                let (w, h) = self.requested;
+                let mut cpu =
+                    Self::new(self.codec, w, h, None).context("reopen MFT without DXGI")?;
+                let mut recovered = Vec::new();
+                for input in samples {
+                    recovered.extend(
+                        cpu.submit(&input, start)
+                            .context("replay compressed startup input")?,
+                    );
+                }
+                *self = cpu;
+                Ok(recovered)
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<Vec<DecodedFrame>> {
