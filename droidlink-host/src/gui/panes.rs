@@ -70,7 +70,7 @@ impl Group {
             let frames = c.frames.load(Ordering::Acquire);
             let overlap = c.overlapping.load(Ordering::Acquire);
             let after = c.after_close.load(Ordering::Acquire);
-            println!(
+            crate::report!(
                 "pane display={id} frames={frames} overlapping={overlap} after_first_close={after} device_removed=false"
             );
             if self.0.len() > 1 && (test_close || bench) {

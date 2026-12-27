@@ -1,6 +1,6 @@
 //! COM objects never leave the render MTA. Owned events outlive the audio
 //! client and waiting on the stop event makes drop independent of callbacks.
-use super::{BUFFERED_PACKETS, Encoding, Format, Mixer, PACKET_BYTES, Packet, Timing};
+use super::{Anchor, BUFFERED_PACKETS, Encoding, Format, Mixer, PACKET_BYTES, Packet, Timing};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -50,6 +50,12 @@ fn event(manual: bool) -> Result<OwnedHandle> {
 struct Shared {
     stop: OwnedHandle,
     video: Mutex<Option<(u64, Instant)>>,
+    adaptive: bool,
+    anchor: Mutex<Option<Anchor>>,
+    jitter_us: AtomicU64,
+    target_us: AtomicU64,
+    av_abs_mean_us: AtomicU64,
+    missing: AtomicU64,
     volume: AtomicU32,
     muted: AtomicBool,
     alive: AtomicBool,
@@ -67,10 +73,16 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn new(volume: u32, muted: bool) -> Result<Self> {
+    pub fn new(volume: u32, muted: bool, adaptive: bool) -> Result<Self> {
         let state = Arc::new(Shared {
             stop: event(true)?,
             video: Mutex::default(),
+            adaptive,
+            anchor: Mutex::default(),
+            jitter_us: AtomicU64::new(0),
+            target_us: AtomicU64::new(0),
+            av_abs_mean_us: AtomicU64::new(0),
+            missing: AtomicU64::new(0),
             volume: AtomicU32::new(volume.min(200)),
             muted: AtomicBool::new(muted),
             alive: AtomicBool::new(false),
@@ -122,6 +134,7 @@ impl Output {
             return;
         };
         let packet = Packet {
+            arrived: Instant::now(),
             pts_us,
             origin,
             data: *data,
@@ -131,6 +144,28 @@ impl Output {
         }
     }
 
+    pub fn deadline(&self, pts: u64, now: Instant) -> Instant {
+        if !self.state.adaptive || !self.state.alive.load(Ordering::Acquire) {
+            return now;
+        }
+        self.state
+            .anchor
+            .try_lock()
+            .ok()
+            .and_then(|a| *a)
+            .map_or(now, |a| a.deadline(pts, now))
+    }
+    pub fn metrics(&self) -> [u64; 5] {
+        let s = &self.state;
+        [
+            &s.underruns,
+            &s.missing,
+            &s.jitter_us,
+            &s.target_us,
+            &s.av_abs_mean_us,
+        ]
+        .map(|x| x.load(Ordering::Relaxed))
+    }
     pub fn present(&self, pts_us: u64) {
         if let Ok(mut stamp) = self.state.video.try_lock() {
             *stamp = Some((pts_us, Instant::now()));
@@ -409,7 +444,7 @@ impl Endpoint {
         let target = maximum.min(period + (fmt.rate * 3).div_ceil(1000));
         let sink: IAudioRenderClient = unsafe { client.GetService()? };
         let latency_100ns = unsafe { client.GetStreamLatency().unwrap_or(0) };
-        println!(
+        crate::report!(
             "audio_output backend=wasapi-event mode=shared api={api} rate={} channels={} packing={:?} period_frames={period} capacity_frames={size} target_frames={target} stream_latency_us={}",
             fmt.rate,
             fmt.channels,
@@ -471,7 +506,7 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
         HANDLE(signal.as_raw_handle()),
     ];
     let endpoint = Endpoint::open(handles[1]).context("open Windows playback endpoint")?;
-    let mut mixer = Mixer::new();
+    let mut mixer = Mixer::new(state.adaptive);
     let mut scratch = vec![0; endpoint.maximum as usize * endpoint.fmt.stride()];
     let mut target = endpoint.target;
     let mut empty = 0u64;
@@ -529,6 +564,18 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
                 .underruns
                 .store(mixer.stats.underruns, Ordering::Relaxed);
             state.dropped.store(mixer.stats.dropped, Ordering::Relaxed);
+            state.missing.store(mixer.stats.missing, Ordering::Relaxed);
+            state.av_abs_mean_us.store(
+                (mixer.stats.abs_av_us / u128::from(mixer.stats.av_samples.max(1))) as u64,
+                Ordering::Relaxed,
+            );
+            if let Some(s) = &mixer.servo {
+                state.target_us.store(s.target_us as u64, Ordering::Relaxed);
+                state.jitter_us.store(s.jitter_us as u64, Ordering::Relaxed);
+                if let Ok(mut a) = state.anchor.try_lock() {
+                    *a = mixer.anchor;
+                }
+            }
             state
                 .delay_us
                 .store(mixer.stats.last_delay.unwrap_or(0), Ordering::Relaxed);
@@ -538,12 +585,12 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
     let s = &mixer.stats;
     let rejected = state.rejected.load(Ordering::Relaxed);
     let pending = rx.try_iter().take(BUFFERED_PACKETS).count() + mixer.queue.len();
-    println!(
+    crate::report!(
         concat!(
             "audio_render backend=wasapi-event events={} packets={} played_frames={} underruns={} engine_empty={} final_target_frames={} ",
             "missing_frames={} rebuffer_frames={} dropped_packets={} writer_overflow={} late_drop={} pending_packets={} ",
             "e2e_basis=capture_to_endpoint_padding e2e_samples={} e2e_mean_us={} e2e_p50_ms={} e2e_p95_ms={} e2e_p99_ms={} ",
-            "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={}"
+            "av_samples={} av_abs_mean_us={} av_last_us={} drift_ppm={} peak_abs_ppm={} volume={} muted={} audio_mode={} jitter_p95_us={} source_target_us={}"
         ),
         s.events,
         s.received,
@@ -568,7 +615,10 @@ fn run(state: &Shared, rx: Receiver<Packet>, ready: &SyncSender<Result<(), Strin
         mixer.ppm,
         s.max_ppm,
         state.volume.load(Ordering::Relaxed),
-        state.muted.load(Ordering::Relaxed)
+        state.muted.load(Ordering::Relaxed),
+        if state.adaptive { "adaptive" } else { "legacy" },
+        state.jitter_us.load(Ordering::Relaxed),
+        state.target_us.load(Ordering::Relaxed)
     );
     result
 }

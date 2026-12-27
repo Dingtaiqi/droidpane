@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod clock;
+use clock::{Anchor, Servo};
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -74,6 +76,7 @@ impl Format {
 }
 
 struct Packet {
+    arrived: Instant,
     pts_us: u64,
     origin: Option<Instant>,
     data: [u8; PACKET_BYTES],
@@ -129,6 +132,8 @@ impl Stats {
 }
 
 struct Mixer {
+    servo: Option<Servo>,
+    anchor: Option<Anchor>,
     queue: VecDeque<Packet>,
     // Fractional position in the first packet, never in endpoint frames.
     phase: f64,
@@ -140,8 +145,10 @@ struct Mixer {
 }
 
 impl Mixer {
-    fn new() -> Self {
+    fn new(adaptive: bool) -> Self {
         Self {
+            servo: adaptive.then(Servo::default),
+            anchor: None,
             queue: VecDeque::with_capacity(BUFFERED_PACKETS),
             phase: 0.0,
             running: false,
@@ -163,6 +170,9 @@ impl Mixer {
 
     fn push(&mut self, packet: Packet) {
         self.stats.received += 1;
+        if let Some(s) = &mut self.servo {
+            s.arrival(packet.arrived);
+        }
         if self.queue.len() == BUFFERED_PACKETS {
             self.discard();
         }
@@ -174,7 +184,7 @@ impl Mixer {
     /// for the corresponding quiet interval, without adding delay for a
     /// source that already tracks the endpoint's event clock.
     fn batch(&mut self, packets: usize) {
-        if packets >= 2 {
+        if self.servo.is_none() && packets >= 2 {
             let extra = 8_000 + (packets.saturating_sub(2).min(2) as i64) * 3_000;
             self.reserve_us = self.reserve_us.max(extra);
         }
@@ -217,6 +227,11 @@ impl Mixer {
     /// of video during pause, rotation or decoder restart.
     fn regulate(&mut self, skew: Option<i64>, quantum_us: u64) {
         let queued = (self.available() * US / f64::from(RATE)) as i64;
+        if let Some(s) = &mut self.servo {
+            self.ppm = s.correct(queued, skew, self.ppm, quantum_us);
+            self.stats.max_ppm = self.stats.max_ppm.max(self.ppm.unsigned_abs());
+            return;
+        }
         self.stable_us += quantum_us;
         if self.stable_us >= 8_000_000 {
             self.stable_us = 0;
@@ -273,6 +288,10 @@ impl Mixer {
         let quantum_us = count as u64 * 1_000_000 / u64::from(fmt.rate);
         out.fill(0);
         self.stats.events += 1;
+        self.anchor = None;
+        if let Some(s) = &mut self.servo {
+            s.update(quantum_us);
+        }
 
         // Never replay a long backlog after a device glitch or a suspended
         // process. Trim stale capture data before making a new clock estimate.
@@ -292,15 +311,27 @@ impl Mixer {
         // supplies several packets in one burst together with USB jitter
         // needs additional headroom. Count recovery silence separately.
         if !self.running {
-            if self.queue.len()
-                < 2 + usize::from(self.reserve_us > 0) + usize::from(self.reserve_us > 12000)
-            {
+            let wait = match &self.servo {
+                Some(s) => self.available() * US / f64::from(RATE) < s.initial_us() as f64,
+                None => {
+                    self.queue.len()
+                        < 2 + usize::from(self.reserve_us > 0)
+                            + usize::from(self.reserve_us > 12000)
+                }
+            };
+            if wait {
                 if self.stats.underruns > 0 {
                     self.stats.rebuffer += count as u64;
                 }
                 return 0;
             }
             self.running = true;
+        }
+        if self.servo.is_some() {
+            self.anchor = self.first_time().map(|pts_us| Anchor {
+                pts_us,
+                when: now + Duration::from_micros(padding_us),
+            });
         }
         self.stats.last_av = skew;
         if let Some(us) = skew {
@@ -326,6 +357,10 @@ impl Mixer {
         for dst in out.chunks_exact_mut(fmt.stride()) {
             if self.queue.is_empty() {
                 self.stats.underruns += 1;
+                self.anchor = None;
+                if let Some(s) = &mut self.servo {
+                    s.starved();
+                }
                 self.stats.missing += (count - played) as u64;
                 self.running = false;
                 self.reserve_us = (self.reserve_us + 6000).min(18000);
@@ -367,6 +402,7 @@ mod tests {
             pair[2..].copy_from_slice(&(-10000i16).to_le_bytes());
         }
         Packet {
+            arrived: Instant::now(),
             pts_us: 2_000_000 + i * 10_000,
             origin,
             data,
@@ -411,7 +447,7 @@ mod tests {
     #[test]
     fn resamples_and_mute_consumes_unmodified_source_time() {
         for (rate, frames) in [(44100, 441), (48000, 480), (96000, 960)] {
-            let mut m = Mixer::new();
+            let mut m = Mixer::new(false);
             let now = Instant::now();
             let mut out = vec![0xff; frames * 4];
             let fmt = Format { rate, ..STEREO };
@@ -445,7 +481,7 @@ mod tests {
     }
     #[test]
     fn fractional_edge_absorbs_a_single_frame_deficit_within_budget() {
-        let mut m = Mixer::new();
+        let mut m = Mixer::new(false);
         let mut out = [0u8; 480 * 4];
         m.push(block(1, None));
         m.running = true;
@@ -457,7 +493,7 @@ mod tests {
     }
     #[test]
     fn no_replay_after_pause_and_rebuffer_only_once() {
-        let mut m = Mixer::new();
+        let mut m = Mixer::new(false);
         let now = Instant::now();
         let mut out = vec![0; 4 * 480];
         for i in 0..10 {
@@ -489,7 +525,7 @@ mod tests {
     }
     #[test]
     fn compares_monotonic_clock_and_limits_drift() {
-        let mut m = Mixer::new();
+        let mut m = Mixer::new(false);
         let now = Instant::now();
         m.push(block(0, None));
         m.push(block(1, None));
@@ -529,7 +565,7 @@ mod tests {
         // and one in five packets delayed by 1 ms. No sleeping or real device.
         for ppm in [-900i64, 900] {
             let start = Instant::now();
-            let mut mixer = Mixer::new();
+            let mut mixer = Mixer::new(false);
             let mut written = 0;
             let mut out = [0u8; 240 * 4];
             let period_us = 10_000 - ppm / 100;
@@ -560,7 +596,7 @@ mod tests {
     }
     #[test]
     fn two_packet_hal_bursts_do_not_drain_the_jitter_reserve() {
-        let mut m = Mixer::new();
+        let mut m = Mixer::new(false);
         let mut out = [0u8; 480 * 4];
         let start = Instant::now();
         let mut packet = 0;
@@ -595,8 +631,66 @@ mod tests {
         assert!(m.stats.percentile(95) < 75);
     }
     #[test]
+    fn adaptive_mixer_survives_hal_bursts_clock_drift_and_short_link_stalls() {
+        for ppm in [-700i64, 700] {
+            let mut mixer = Mixer::new(true);
+            let start = Instant::now();
+            let mut out = [0u8; 240 * 4];
+            let mut written = 0u64;
+            let period = (10_000 - ppm / 100) as u64;
+            for event in 0..4800u64 {
+                let elapsed = event * 5_000;
+                let now = start + Duration::from_micros(elapsed);
+                let mut batch = 0;
+                loop {
+                    let jitter = match (written / 2) % 37 {
+                        4 => 10_000,
+                        9 => 5_000,
+                        _ => 0,
+                    };
+                    let arrived = (written + 2) * period + jitter;
+                    if arrived > elapsed {
+                        break;
+                    }
+                    for _ in 0..2 {
+                        let at = start + Duration::from_micros(written * period);
+                        let mut p = block(written, Some(at));
+                        p.arrived = start + Duration::from_micros(arrived);
+                        p.pts_us = 2_000_000 + written * period;
+                        mixer.push(p);
+                        batch += 1;
+                        written += 1;
+                    }
+                }
+                mixer.batch(batch);
+                let video =
+                    (!(1200..2400).contains(&event)).then_some((2_000_000 + elapsed - 40_000, now));
+                mixer.render(
+                    &mut out,
+                    STEREO,
+                    Timing {
+                        now,
+                        padding_us: 3000,
+                        video,
+                    },
+                    0.0,
+                );
+            }
+            assert_eq!(mixer.stats.underruns, 0);
+            assert_eq!(mixer.stats.missing, 0);
+            assert_eq!(mixer.stats.dropped, 0);
+            assert!(mixer.stats.av_samples > 3500);
+            assert!(mixer.stats.max_ppm <= MAX_PPM as u32);
+            assert!(mixer.stats.percentile(95) < 70);
+            assert!(mixer.anchor.is_some());
+            let servo = mixer.servo.unwrap();
+            assert!((9_000..=12_000).contains(&servo.jitter_us));
+            assert!((30_000..=36_000).contains(&servo.target_us));
+        }
+    }
+    #[test]
     fn fractional_interpolation_across_packet_boundary() {
-        let mut m = Mixer::new();
+        let mut m = Mixer::new(false);
         m.push(block(0, None));
         let mut second = block(1, None);
         second.data[..2].copy_from_slice(&(-12_345i16).to_le_bytes());

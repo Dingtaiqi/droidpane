@@ -22,6 +22,8 @@ mod mapping;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mp4;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod profile;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod recording;
 #[allow(dead_code)]
 mod session;

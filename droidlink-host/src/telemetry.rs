@@ -4,6 +4,25 @@ use anyhow::{Result, ensure};
 use droidlink_proto::{Header, Kind};
 use std::{collections::VecDeque, net::TcpStream, time::Instant};
 
+// Reserve stdout for machine-readable telemetry only when requested.
+// Other runs retain their existing human-readable output streams.
+static JSON_STDOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(windows, test))]
+pub fn reserve_stdout() {
+    JSON_STDOUT.store(true, std::sync::atomic::Ordering::Release);
+}
+pub fn report(args: std::fmt::Arguments<'_>) {
+    if JSON_STDOUT.load(std::sync::atomic::Ordering::Acquire) {
+        eprintln!("{args}");
+    } else {
+        println!("{args}");
+    }
+}
+#[macro_export]
+macro_rules! report {
+    ($($arg:tt)*) => { $crate::telemetry::report(format_args!($($arg)*)) };
+}
+
 pub struct Clock {
     epoch: Instant,
     rtt: u64,

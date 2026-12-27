@@ -46,6 +46,19 @@ impl Adaptation {
             backlog: 0,
         }
     }
+    pub fn idle(&self) -> bool {
+        self.sent.is_none() && self.applied.is_none()
+    }
+    pub fn reconfigure(&mut self, bps: u32, fps: u32, drops: u64) {
+        // Preserve the independent feedback sequences across generations.
+        self.controller = Controller::new(bps, fps);
+        self.bitrate = bps;
+        self.oldest = drops;
+        self.frames = 0;
+        self.late_us = 0;
+        self.backlog = 0;
+        self.last = Instant::now();
+    }
     pub fn frame(&mut self, io: &mut TcpStream, sink_us: u64) -> Result<()> {
         if !self.enabled {
             return Ok(());

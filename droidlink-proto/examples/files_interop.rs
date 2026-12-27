@@ -255,6 +255,9 @@ fn protocol() -> Result<()> {
             (Kind::Proceed, 0),
             (Kind::Block, BLOCK),
             (Kind::Digest, 32),
+            (Kind::Profile, 16),
+            (Kind::AdaptiveAudio, 0),
+            (Kind::LabAudio, 4),
         ] {
             let h = Header::new(kind, 7, 99);
             h.send(io, &vec![0x33; n])?;
@@ -267,6 +270,7 @@ fn protocol() -> Result<()> {
             (Kind::Stamp, 8),
             (Kind::Video, 17),
             (Kind::Prefix, 40),
+            (Kind::ProfileStatus, 16),
         ] {
             Header::receive(io, &mut b)?.expect(kind, 7, 99)?;
             ensure!(b.len() == n);
@@ -288,7 +292,22 @@ fn protocol() -> Result<()> {
             Ok(())
         })?;
     }
-    println!("PASS 20 opcodes + wrong magic/type/length + truncated JVM frame");
+    for (kind, n) in [
+        (Kind::Profile, 16),
+        (Kind::AdaptiveAudio, 0),
+        (Kind::LabAudio, 4),
+    ] {
+        let mut raw = Header::new(kind, 7, 1).encode(n)?;
+        raw[27] = (n + 1) as u8;
+        jvm("reject", |peer| {
+            peer.write_all(&raw)?;
+            peer.write_all(&vec![0; n + 1])?;
+            Ok(())
+        })?;
+    }
+    println!(
+        "PASS 24 opcodes including profiles and isolated audio + wrong magic/type/length + truncated JVM frame"
+    );
     Ok(())
 }
 fn main() -> Result<()> {

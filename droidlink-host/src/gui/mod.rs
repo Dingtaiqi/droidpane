@@ -9,7 +9,13 @@ mod color;
 mod input;
 pub mod layout;
 #[cfg(any(windows, test))]
+mod metrics;
+#[cfg(any(windows, test))]
+mod pacing;
+#[cfg(any(windows, test))]
 mod panes;
+#[cfg(any(windows, test))]
+mod tiling;
 
 #[cfg(windows)]
 mod bench;
@@ -53,18 +59,25 @@ mod win {
         native,
         window::{self, Window, pump_messages},
     };
+    use super::{
+        metrics::{self, Event},
+        pacing::Schedule,
+    };
     use crate::session::DisplayLink;
     use crate::{
         adb::Adb,
         audio_link, control, data,
         mapping::ShmReader,
-        recording::{Feed, Recording},
+        mp4::Format,
+        profile::Profile,
+        recording::{self, Feed, Recorder, State as RecordState},
         session::Session,
         video,
         wasapi::Output,
     };
     use anyhow::{Context, Result, bail, ensure};
     use droidlink_proto::Kind;
+    use droidlink_proto::audio::Mode as AudioMode;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +104,14 @@ mod win {
         lab_abr: bool,
         adaptive: Option<bool>,
         record: Option<PathBuf>,
+        record_dir: Option<PathBuf>,
+        record_format: Format,
+        audio_mode: Option<AudioMode>,
+        telemetry: Option<PathBuf>,
+        metrics: metrics::Sink,
+        lab_switch: bool,
+        layout: Option<PathBuf>,
+        tiles: Option<super::tiling::Group>,
         audio: bool,
         volume: u32,
         muted: bool,
@@ -124,6 +145,14 @@ mod win {
                 lab_abr: false,
                 adaptive: None,
                 record: None,
+                record_dir: None,
+                record_format: Format::Mp4,
+                audio_mode: None,
+                telemetry: None,
+                metrics: metrics::Sink::default(),
+                lab_switch: false,
+                layout: None,
+                tiles: None,
                 audio: false,
                 volume: 100,
                 muted: false,
@@ -161,6 +190,12 @@ mod win {
   --bitrate BPS          Video bitrate ceiling (default 8000000)
   --no-abr               Keep the fixed video bitrate
   --audio                Duplicate allowed playback to one WASAPI output
+  --audio-mode legacy|adaptive   Enable audio, choose timing and buffering
+  --record-dir DIR       New independent MP4 file for every display
+  --record-format mp4|fmp4   Classic (default) or checkpointed fragments
+  --layout PATH          Save and restore manually positioned visible windows
+  --telemetry PATH|-     JSON Lines to a new file or stdout, live mode
+  --lab-switch           Exercise profile and recording keys on one hidden fixture
   --volume 0..200        Local gain in percent (enables audio, default 100)
   --mute                 Start locally muted (enables audio)
   --record FILE.mp4      Record first display and optional original PCM
@@ -170,6 +205,7 @@ mod win {
   --vsync                Enable DXGI VSync
   --shm NAME             Attach read-only to Local\\DroidLink-* mapping
   --demo [--seconds N]   Animated GPU test window
+  --record-probe FILE h264|hevc mp4|fmp4    Offline synthetic video + silent PCM
   --bench                Decode and present 300 test frames
   --bench-frames N       Set benchmark size (1..10000)
   --no-dxgi-zero-copy    Use system memory NV12 decoder output
@@ -182,6 +218,8 @@ mod win {
 Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
          Alt+I statistics | Alt+O panel on/off (display 0) | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
          Alt+M local mute | Alt+Plus / Alt+Minus volume
+         Alt+R toggle recording | Alt+1/2/3 economy/balanced/original
+         Alt+T retile | Alt+N next monitor | Alt+Shift+T release this placement
          Right back | Middle home | Wheel scroll | Drop files into Download";
 
     impl GuiOpts {
@@ -191,7 +229,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             while i < args.len() {
                 match args[i].as_str() {
                     "--help" | "-h" | "help" => {
-                        println!("{GUI_USAGE}");
+                        crate::report!("{GUI_USAGE}");
                         return Ok(None);
                     }
                     "--serial" => {
@@ -210,6 +248,45 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "--abr" => o.adaptive = Some(true),
                     "--audio" => o.audio = true,
                     "--no-audio" => o.audio = false,
+                    "--audio-mode" => {
+                        ensure!(o.audio_mode.is_none(), "choose one audio mode");
+                        i += 1;
+                        o.audio_mode = Some(args.get(i).context("missing audio mode")?.parse()?);
+                        o.audio = true;
+                    }
+                    "--record-format" => {
+                        i += 1;
+                        o.record_format =
+                            args.get(i).context("missing recording format")?.parse()?;
+                    }
+                    "--record-dir" => {
+                        i += 1;
+                        let dir = args.get(i).context("missing directory")?;
+                        ensure!(
+                            !dir.is_empty() && o.record.is_none() && o.record_dir.is_none(),
+                            "choose one recording output"
+                        );
+                        o.record_dir = Some(PathBuf::from(dir));
+                    }
+                    "--layout" => {
+                        i += 1;
+                        let path = args.get(i).context("missing layout path")?;
+                        ensure!(
+                            !path.is_empty() && o.layout.is_none(),
+                            "choose one layout path"
+                        );
+                        o.layout = Some(PathBuf::from(path));
+                    }
+                    "--telemetry" => {
+                        i += 1;
+                        let path = args.get(i).context("missing telemetry destination")?;
+                        ensure!(
+                            !path.is_empty() && o.telemetry.is_none(),
+                            "choose one telemetry destination"
+                        );
+                        o.telemetry = Some(PathBuf::from(path));
+                    }
+                    "--lab-switch" => o.lab_switch = true,
                     "--mute" => {
                         o.audio = true;
                         o.muted = true;
@@ -224,7 +301,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         i += 1;
                         let path = args.get(i).context("missing MP4 file name")?;
                         ensure!(
-                            !path.is_empty() && o.record.is_none(),
+                            !path.is_empty() && o.record.is_none() && o.record_dir.is_none(),
                             "choose one MP4 file name"
                         );
                         o.record = Some(PathBuf::from(path));
@@ -384,7 +461,12 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             );
             ensure!(
                 matches!(o.mode, Mode::Live)
-                    || (!o.audio && o.record.is_none() && o.adaptive.is_none()),
+                    || (!o.audio
+                        && o.record.is_none()
+                        && o.record_dir.is_none()
+                        && o.telemetry.is_none()
+                        && o.adaptive.is_none()
+                        && o.record_format == Format::Mp4),
                 "audio, recording and ABR require live mode"
             );
             ensure!(
@@ -394,13 +476,30 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         && o.adaptive != Some(false)),
                 "lab ABR requires a fixed, timed lab of at least 10 s"
             );
+            ensure!(
+                !o.lab_switch
+                    || (o.lab_fixed
+                        && o.jar.is_none()
+                        && o.record_dir.is_some()
+                        && o.live_seconds.is_some_and(|n| n >= 11)),
+                "lab switch requires a timed fixed lab and --record-dir"
+            );
+            ensure!(
+                !o.lab_bars || !o.audio || o.jar.is_none(),
+                "isolated audio requires the embedded agent"
+            );
+            ensure!(
+                o.layout.is_none() || !o.hidden,
+                "saved placement requires visible windows"
+            );
             Ok(Some(o))
         }
     }
 
     #[derive(Clone, Default)]
     struct Media {
-        feed: Option<Feed>,
+        feeds: Vec<Feed>,
+        targets: Vec<DisplayLink>,
         status: audio_link::Status,
         speaker: Option<Arc<Output>>,
     }
@@ -429,22 +528,36 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     }
 
     fn audio(opts: &mut GuiOpts) -> Result<audio_link::Receiver> {
-        match Output::new(opts.volume, opts.muted) {
+        let mode = opts.audio_mode.unwrap_or(if opts.jar.is_some() {
+            AudioMode::Legacy
+        } else {
+            AudioMode::Adaptive
+        });
+        opts.audio_mode = Some(mode);
+        match Output::new(
+            opts.volume,
+            opts.muted || opts.lab_bars,
+            mode == AudioMode::Adaptive,
+        ) {
             Ok(player) => opts.media.speaker = Some(Arc::new(player)),
             Err(e) => eprintln!("WASAPI unavailable: {e:#}; video and recording continue"),
         }
         let player = opts.media.speaker.clone();
         let end = player.clone();
-        let feed = opts.media.feed.clone();
+        let feeds = opts.media.feeds.clone();
         audio_link::Receiver::spawn(
-            opts.adb.clone(),
-            opts.jar.clone(),
+            opts.media
+                .targets
+                .first()
+                .context("missing audio display")?
+                .clone(),
+            mode,
             opts.media.status.clone(),
             move |pts, origin, pcm| {
                 if let Some(speaker) = &player {
                     speaker.push(pts, origin, pcm);
                 }
-                if let Some(feed) = &feed {
+                for feed in &feeds {
                     feed.audio(pts, pcm);
                 }
             },
@@ -457,9 +570,46 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     }
 
     pub fn run_gui(args: &[String]) -> Result<()> {
+        if let [flag, path, codec, format] = args
+            && flag == "--record-probe"
+        {
+            let codec = match codec.as_str() {
+                "h264" => Codec::H264,
+                "hevc" => Codec::Hevc,
+                _ => bail!("invalid probe codec"),
+            };
+            return super::bench::record_probe(std::path::Path::new(path), codec, format.parse()?);
+        }
         let Some(mut opts) = GuiOpts::parse(args)? else {
             return Ok(());
         };
+        if !opts.hidden {
+            opts.tiles = Some(super::tiling::Group::new(
+                &opts.displays,
+                window::monitors()?,
+                opts.layout.clone(),
+            )?);
+        }
+        let tiles = opts.tiles.clone();
+        let writer = if let Some(path) = opts.telemetry.as_deref() {
+            let (sink, writer) = metrics::Writer::open(path)?;
+            opts.metrics = sink;
+            Some(writer)
+        } else {
+            None
+        };
+        let result = run_windows(opts);
+        if result.is_ok()
+            && let Some(tiles) = tiles
+        {
+            tiles.save()?;
+        }
+        if let Some(writer) = writer {
+            writer.finish()?;
+        }
+        result
+    }
+    fn run_windows(mut opts: GuiOpts) -> Result<()> {
         let _mf = ComMfGuard::new()?;
         let count = opts.displays.len();
         let gpu = SharedDevice::new(count)?;
@@ -477,14 +627,17 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         };
         if matches!(opts.mode, Mode::Live) {
             opts.adb = opts.adb.pinned()?;
+            // Validate all private identities before starting any channel.
+            // The audio worker inherits the first pinned fixture name.
+            opts.media.targets = opts
+                .displays
+                .iter()
+                .map(|&display| {
+                    DisplayLink::new(opts.adb.clone(), opts.jar.clone(), display, opts.lab_bars)
+                })
+                .collect::<Result<_>>()?;
         }
-        let recording = opts
-            .record
-            .as_deref()
-            .map(|path| Recording::create(path, u32::from(opts.codec == Codec::Hevc), opts.fps))
-            .transpose()?;
-        opts.media.feed = recording.as_ref().map(|r| r.feed.clone());
-        let recording = Mutex::new(recording);
+        opts.media.feeds = (0..count).map(|_| Feed::default()).collect();
         let _receiver = if opts.audio {
             match audio(&mut opts) {
                 Ok(worker) => Some(worker),
@@ -499,17 +652,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let run = |index: usize| -> Result<()> {
             let mut local = opts.clone();
             local.display = opts.displays[index];
-            let writer = if index == 0 {
-                recording.lock().unwrap_or_else(|e| e.into_inner()).take()
-            } else {
-                local.media.feed = None;
-                None
-            };
             let result = run_window(&local, &gpu, &group, index, fixture.as_ref());
             group.close(index);
-            if let Some(output) = writer {
-                output.finish()?;
-            }
             eprintln!(
                 "window_closed display={} ok={}",
                 local.display,
@@ -568,7 +712,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     h,
                     opts.hidden,
                     false,
-                    (index, opts.displays.len()),
+                    opts.tiles.as_ref().map(|t| t.pane(index)),
                 )?;
                 super::bench::run(
                     gpu,
@@ -626,7 +770,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             opts.height,
             opts.hidden,
             false,
-            (0, 1),
+            opts.tiles.as_ref().map(|t| t.pane(0)),
         )?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
@@ -682,8 +826,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     bytes[16..20] == fw.to_be_bytes() && bytes[20..24] == fh.to_be_bytes(),
                     "wrong source PNG dimensions"
                 );
-                println!(
-                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume",
+                crate::report!(
+                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume,Alt+R,Alt+1/2/3,Alt+T,Alt+N",
                     bytes.len(),
                     renderer.path()
                 );
@@ -706,7 +850,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 break;
             }
         }
-        println!(
+        crate::report!(
             "demo renderer={} frames={} p50_us={} p99_us={} fps={:.2}",
             renderer.label(),
             hud.total_frames(),
@@ -988,8 +1132,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         target: &DisplayLink,
         cfg: video::Config,
         stop: &AtomicBool,
-        record: Option<Feed>,
+        record: Feed,
         adaptive: bool,
+        profile: Option<&Profile>,
     ) {
         let mut tries = 0u8;
         let mut retry_delay = 0u8;
@@ -1002,7 +1147,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     session.rtt_us,
                     tries,
                     video::StreamExtras {
-                        record: record.as_ref(),
+                        record: Some(&record),
+                        profile,
                         adaptive,
                         overwrites: Some(&|| frames.dropped()),
                     },
@@ -1079,23 +1225,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     }
     fn viewer(opts: &GuiOpts, gpu: &SharedDevice, group: &Group, index: usize) -> Result<()> {
         let live = matches!(opts.mode, Mode::Live);
-        let pinned = live
-            .then(|| {
-                DisplayLink::new(
-                    opts.adb.clone(),
-                    opts.jar.clone(),
-                    opts.display,
-                    opts.lab_bars,
-                )
-            })
-            .transpose()?;
+        let pinned = opts.media.targets.get(index).cloned();
         let win = Window::create(
             "DroidPane",
             opts.width,
             opts.height,
             opts.hidden,
             live,
-            (index, opts.displays.len()),
+            opts.tiles.as_ref().map(|t| t.pane(index)),
         )?;
         let hwnd = win.0;
         let (w, h) = window::client(hwnd)?;
@@ -1115,6 +1252,29 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             times: video::FrameTimes::default(),
             frames: output,
         };
+        let profile = Arc::new(Profile::default());
+        let mut recorder = Recorder::new(opts.media.feeds[index].clone());
+        let codec = u32::from(opts.codec == Codec::Hevc);
+        let start_record = |rec: &mut Recorder, first: bool| {
+            let path = if let Some(path) = &opts.record
+                && index == 0
+                && first
+            {
+                Ok(path.clone())
+            } else {
+                let dir = opts
+                    .record_dir
+                    .as_deref()
+                    .or_else(|| opts.record.as_deref().and_then(std::path::Path::parent))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                recording::new_path(dir, opts.display)
+            };
+            rec.start(path, codec, opts.fps, opts.record_format, opts.audio);
+        };
+        if live && (opts.record_dir.is_some() || index == 0 && opts.record.is_some()) {
+            start_record(&mut recorder, true);
+        }
         let mut workers = Workers::new();
         let transfer = Transfer::default();
         let events = if let Some(target) = pinned {
@@ -1128,10 +1288,19 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 codec: u32::from(opts.codec == Codec::Hevc),
             };
             let events = interaction(&mut workers, target.clone(), opts, transfer.clone());
-            let record = opts.media.feed.clone();
+            let record = opts.media.feeds[index].clone();
+            let controls = opts.jar.is_none().then(|| profile.clone());
             let adaptive = opts.adaptive.unwrap_or(opts.jar.is_none());
             workers.spawn(move |stop| {
-                stream(&mut make_decoder(), &target, cfg, &stop, record, adaptive)
+                stream(
+                    &mut make_decoder(),
+                    &target,
+                    cfg,
+                    &stop,
+                    record,
+                    adaptive,
+                    controls.as_deref(),
+                )
             });
             Some(events)
         } else if let Mode::Shm(name) = &opts.mode {
@@ -1154,7 +1323,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut hud = PerfHud::new(240);
         let start = Instant::now();
         let mut last_title = start;
-        let mut recording_failed = false;
+        let mut previous_state = None;
+        let mut previous_profile = (3, 0);
+        let mut last_metric = start;
+        let mut schedule = Schedule::default();
+        let mut switch_step = 0;
+        let mut saw_economy = false;
+        let mut saw_restart = false;
+        let mut saw_stop = false;
         let mut recent = VecDeque::with_capacity(240);
         let mut bytes = 0u64;
         let mut sample = (start, 0u64);
@@ -1182,7 +1358,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     .is_some_and(|n| start.elapsed() >= Duration::from_secs(u64::from(n)))
             {
                 window::close_lab(hwnd)?;
-                println!(
+                crate::report!(
                     "lab_close display={} frames={} action=WM_CLOSE",
                     opts.display,
                     hud.total_frames()
@@ -1198,6 +1374,30 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 break;
             }
             opts.media.audio_keys();
+            if opts.lab_switch
+                && index == 0
+                && switch_step < 4
+                && start.elapsed().as_secs() >= 2 + 2 * switch_step
+            {
+                let key = [0x31, 0x52, 0x33, 0x52][switch_step as usize];
+                window::lab_key(hwnd, key)?;
+                switch_step += 1;
+            }
+            if window::take_record() && live {
+                match recorder.poll() {
+                    RecordState::Idle | RecordState::Failed => start_record(&mut recorder, false),
+                    RecordState::Active | RecordState::Waiting => recorder.stop(),
+                    RecordState::Stopping => window::status("Finalizing previous recording"),
+                }
+            }
+            if let Some(level) = window::take_profile() {
+                if live && opts.jar.is_none() {
+                    profile.request(level);
+                    window::status(format!("Requested profile {level}"));
+                } else {
+                    window::status("Profiles require live video and the embedded agent");
+                }
+            }
             if opts.lab_abr && index == 0 && (2..4).contains(&start.elapsed().as_secs()) {
                 // Real pressure on this window's single-slot mailbox only.
                 thread::sleep(Duration::from_millis(85));
@@ -1208,7 +1408,27 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             if let Some((w, h)) = resize {
                 renderer.resize(w, h)?;
             }
-            match frames.wait_take(Duration::from_millis(5)) {
+            let incoming = frames.wait_take(schedule.wait(Instant::now()));
+            let update = match incoming {
+                Some(Update::Error(e)) => Some(Update::Error(e)),
+                Some(Update::Reset) => {
+                    schedule.reset();
+                    Some(Update::Reset)
+                }
+                frame => {
+                    if let Some(Update::Frame(p)) = frame {
+                        let now = Instant::now();
+                        let due = opts
+                            .media
+                            .speaker
+                            .as_ref()
+                            .map_or(now, |s| s.deadline(p.timing.media_us, now));
+                        schedule.push(p.generation, due, p);
+                    }
+                    schedule.take(Instant::now()).map(Update::Frame)
+                }
+            };
+            match update {
                 Some(Update::Error(msg)) => bail!("frame reader: {msg}"),
                 Some(Update::Reset) => {
                     window::invalidate();
@@ -1223,7 +1443,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         active = Some(p.generation);
                         first = false;
                         generations += 1;
-                        if opts.lab_fixed {
+                        if opts.lab_fixed && !(opts.lab_switch && index == 0) {
                             ensure!(
                                 (p.frame.width, p.frame.height) == (opts.width, opts.height),
                                 "unexpected fixed display size"
@@ -1238,7 +1458,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         bad_colors +=
                             u32::from(err > 12 || p.frame.color_space != ColorSpace::default());
                         probes += 1;
-                        println!(
+                        crate::report!(
                             "lab_color generation={generations} max_error={err} rotation={} size={}x{}",
                             p.source.rotation * 90,
                             p.frame.width,
@@ -1250,7 +1470,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                                 && png[20..24] == p.frame.height.to_be_bytes(),
                             "unexpected captured frame size"
                         );
-                        println!(
+                        crate::report!(
                             "lab_png generation={generations} bytes={} in_memory=true",
                             png.len()
                         );
@@ -1270,7 +1490,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                     last_present = Some(now);
                     if opts.displays.len() > 1 && progress.elapsed() >= Duration::from_secs(1) {
-                        println!(
+                        crate::report!(
                             "present display={} seconds={:.3} frames={} path={} max_gap_us={max_gap}",
                             opts.display,
                             start.elapsed().as_secs_f64(),
@@ -1321,7 +1541,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                     if !drop_sent && let Some(path) = &opts.lab_drop {
                         native::lab_drop(hwnd, path)?;
-                        println!("lab_win32 WM_DROPFILES=1 unicode=true");
+                        crate::report!("lab_win32 WM_DROPFILES=1 unicode=true");
                         drop_sent = true;
                     }
                 }
@@ -1329,9 +1549,31 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             } else if window::take_capture() {
                 window::status("Waiting for the next frame");
             }
-            let failed = opts.media.feed.as_ref().is_some_and(Feed::failed);
-            if failed != recording_failed || last_title.elapsed() >= Duration::from_millis(200) {
-                recording_failed = failed;
+            let state = recorder.poll();
+            let current = (profile.current(), profile.rejected());
+            let state_changed = previous_state != Some(state);
+            let profile_changed = previous_profile != current;
+            if opts.lab_switch && index == 0 {
+                saw_economy |= current.0 == 1;
+                saw_stop |= switch_step >= 2 && state == RecordState::Idle;
+                saw_restart |= switch_step == 4 && state == RecordState::Active;
+            }
+            if profile_changed {
+                if current.1 != 0 {
+                    window::status(format!("Profile {} rejected", current.1));
+                } else {
+                    window::status(format!("Profile {} active", current.0));
+                }
+            }
+            if state_changed {
+                eprintln!("recording display={} state={}", opts.display, state.label());
+            }
+            if state_changed
+                || profile_changed
+                || last_title.elapsed() >= Duration::from_millis(200)
+            {
+                previous_state = Some(state);
+                previous_profile = current;
                 if sample.0.elapsed() >= Duration::from_millis(500) {
                     mbps = 8e-6 * (bytes.saturating_sub(sample.1)) as f64
                         / sample.0.elapsed().as_secs_f64();
@@ -1367,8 +1609,13 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 }
                 // The recording indicator belongs in the base title so
                 // Alt+I, upload progress and transient notices cannot hide it.
-                let title =
-                    super::layout::viewer_title(&base, opts.media.feed.as_ref().map(|_| failed));
+                let title = match state {
+                    RecordState::Idle => base.clone(),
+                    RecordState::Waiting => format!("Waiting for IDR · {base}"),
+                    RecordState::Stopping => format!("Finalizing · {base}"),
+                    state => super::layout::viewer_title(&base, Some(state == RecordState::Failed)),
+                };
+                detail.push_str(&format!(" · profile {}", current.0));
                 let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(text) = progress {
                     window::set_title(hwnd, &format!("{title} · {text}"), "");
@@ -1377,11 +1624,76 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 }
                 last_title = Instant::now();
             }
+            if state_changed
+                || profile_changed
+                || last_metric.elapsed() >= Duration::from_millis(500)
+            {
+                let event = if state_changed {
+                    Event::Recording
+                } else if profile_changed {
+                    Event::Profile
+                } else {
+                    Event::Sample
+                };
+                opts.metrics.send(metrics::Sample {
+                    event,
+                    display: opts.display,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    frames: hud.total_frames(),
+                    dropped: frames.dropped(),
+                    sync_skipped: schedule.skipped,
+                    rate_milli: (hud.fps() * 1000.0) as u64,
+                    video_kbps: (mbps * 1000.0) as u64,
+                    generation: generations,
+                    profile: current.0,
+                    rejected: current.1,
+                    recording: state,
+                    mode: opts.audio_mode,
+                    audio: opts.media.speaker.as_ref().map(|s| s.metrics()),
+                })?;
+                last_metric = Instant::now();
+            }
         }
         frames.close();
+        schedule.reset();
         let elapsed = start.elapsed().as_secs_f64();
         drop(workers);
-        println!(
+        let finished = recorder.finish();
+        opts.metrics.send(metrics::Sample {
+            event: Event::Closed,
+            display: opts.display,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            frames: hud.total_frames(),
+            dropped: frames.dropped(),
+            sync_skipped: schedule.skipped,
+            rate_milli: (hud.fps() * 1000.0) as u64,
+            video_kbps: (mbps * 1000.0) as u64,
+            generation: generations,
+            profile: profile.current(),
+            rejected: profile.rejected(),
+            recording: if finished.is_ok() {
+                RecordState::Idle
+            } else {
+                RecordState::Failed
+            },
+            mode: opts.audio_mode,
+            audio: opts.media.speaker.as_ref().map(|s| s.metrics()),
+        })?;
+        finished?;
+        if opts.lab_switch && index == 0 {
+            ensure!(
+                saw_economy
+                    && profile.current() == 3
+                    && generations >= 3
+                    && saw_stop
+                    && saw_restart,
+                "profile or recording transition missing"
+            );
+            crate::report!(
+                "lab_switch profile=1,3 stopped=true restarted=true generations={generations}"
+            );
+        }
+        crate::report!(
             "viewer frames={} generations={generations} seconds={elapsed:.3} fps={:.3} direct={direct} upload={uploaded} bgra={bgra} dropped={} decoder={label} path={} e2e_samples={} e2e_p50_us={} e2e_p95_us={} e2e_p99_us={} display={} max_gap_us={max_gap}",
             hud.total_frames(),
             hud.total_frames() as f64 / elapsed.max(1e-6),
@@ -1397,9 +1709,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             if let Some(rx) = &events {
                 feedback(hwnd, rx, &mut proof);
             }
-            println!(
+            crate::report!(
                 "lab_ack keys={} scrolls={} drops={}",
-                proof.keys, proof.scrolls, proof.drops
+                proof.keys,
+                proof.scrolls,
+                proof.drops
             );
             ensure!(
                 !opts.lab_controls || (controls_sent && proof.keys == 2 && proof.scrolls == 2),
@@ -1409,11 +1723,13 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 opts.lab_drop.is_none() || (drop_sent && proof.drops == 1),
                 "no completed test file"
             );
-            println!(
+            crate::report!(
                 "lab_result generations={generations} probes={probes} bad_colors={bad_colors}"
             );
             ensure!(
-                (if opts.lab_fixed {
+                (if opts.lab_switch && index == 0 {
+                    probes >= 3
+                } else if opts.lab_fixed {
                     probes == 1
                 } else {
                     probes >= 4

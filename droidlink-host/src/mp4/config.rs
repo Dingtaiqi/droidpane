@@ -138,7 +138,7 @@ fn avcc(sets: &[Vec<&[u8]>; 3]) -> Result<Vec<u8>> {
     Ok(config)
 }
 
-fn hvcc(sets: &[Vec<&[u8]>; 3]) -> Result<Vec<u8>> {
+fn hvcc(sets: &[Vec<&[u8]>; 3], in_band: bool) -> Result<Vec<u8>> {
     ensure!(
         sets.iter().all(|s| !s.is_empty()),
         "incomplete HEVC parameter sets"
@@ -170,7 +170,7 @@ fn hvcc(sets: &[Vec<&[u8]>; 3]) -> Result<Vec<u8>> {
     config.extend(layout(&mut bits, true)?);
     config.extend([0, 0, ((sub + 1) << 3) | (nesting << 2) | 3, 3]); // variable FPS, 4-byte lengths
     for (typ, units) in (32..=34).zip(sets) {
-        config.push(0x80 | typ);
+        config.push(if in_band { typ } else { 0x80 | typ });
         config.extend(u16::try_from(units.len())?.to_be_bytes());
         put_set(&mut config, units)?;
     }
@@ -179,7 +179,12 @@ fn hvcc(sets: &[Vec<&[u8]>; 3]) -> Result<Vec<u8>> {
 
 /// Each IDR supplied by the host contains complete current parameter sets.
 /// A delta AU inherits the most recent description. No B frames are requested.
-pub(super) fn convert(hevc: bool, data: &[u8], sample: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+pub(super) fn convert(
+    hevc: bool,
+    data: &[u8],
+    sample: &mut Vec<u8>,
+    in_band: bool,
+) -> Result<Option<Vec<u8>>> {
     sample.clear();
     let mut sets: [Vec<&[u8]>; 3] = Default::default();
     let mut idr = false;
@@ -219,7 +224,9 @@ pub(super) fn convert(hevc: bool, data: &[u8], sample: &mut Vec<u8>) -> Result<O
                 "invalid codec parameter"
             );
             sets[usize::from(i)].push(nal);
-        } else {
+        }
+        // avc3 / hev1 carry parameter sets on every random access unit.
+        if index.is_none() || in_band {
             sample.extend(u32::try_from(nal.len())?.to_be_bytes());
             sample.extend_from_slice(nal);
         }
@@ -228,7 +235,11 @@ pub(super) fn convert(hevc: bool, data: &[u8], sample: &mut Vec<u8>) -> Result<O
     }
     ensure!(idr != delta, "expected a single picture type");
     if idr {
-        Ok(Some(if hevc { hvcc(&sets)? } else { avcc(&sets)? }))
+        Ok(Some(if hevc {
+            hvcc(&sets, in_band)?
+        } else {
+            avcc(&sets)?
+        }))
     } else {
         ensure!(sets.iter().all(Vec::is_empty), "parameter change on delta");
         Ok(None)

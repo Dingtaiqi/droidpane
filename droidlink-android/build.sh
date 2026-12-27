@@ -18,6 +18,8 @@ java -cp "$BUILD/classes:$OUT/test" link.ScreenProbe
 java -cp "$BUILD/classes:$OUT/test" link.VideoProbe
 java -cp "$BUILD/classes:$OUT/test" link.CommandProbe
 java -cp "$BUILD/classes:$OUT/test" link.ControlsProbe
+java -cp "$BUILD/classes:$OUT/test" link.AudioProbe
+java -cp "$BUILD/classes:$OUT/test" link.ProfileProbe
 jar --create --date=2024-01-01T00:00:00Z --file "$BUILD/classes.jar" -C "$BUILD/classes" .
 "$TOOLS/d8" --min-api 29 --lib "$PLATFORM" --output "$BUILD/dex" "$BUILD/classes.jar"
 "$TOOLS/dexdump" -d "$BUILD/dex/classes.dex" > "$BUILD/inspect.txt"

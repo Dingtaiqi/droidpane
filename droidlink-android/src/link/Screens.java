@@ -36,10 +36,12 @@ final class Screens {
         }
     }
     private Map<Integer,Mode> modes=new TreeMap<>();
-    private final int target,boundW,boundH;
+    private final int target;
+    private int boundW,boundH;
     private int eventSeq;
     Screens(int id,int w,int h){target=id;boundW=w;boundH=h;}
     Mode source(){return modes.get(target);}
+    void bounds(int w,int h){boundW=w;boundH=h;}
 
     static int[] activeIds(Object manager) throws ReflectiveOperationException {
         Class<?> cls=manager.getClass();
@@ -101,6 +103,20 @@ final class Screens {
             }
             return new Mode(w,h,c.getField("rotation").getInt(d),identity,name);
         }
+        int findCodecLab(String name) throws Exception {
+            check(name!=null && name.matches(LAB_PREFIX+"dl-[0-9a-f]{32}-codec"),"invalid lab name");
+            int found=-1;
+            for(int id:activeIds(manager)){
+                if(id<=0)continue;
+                Mode mode=source(id);
+                if(mode==null || !name.equals(mode.name))continue;
+                check(found<0,"ambiguous lab display");
+                requireCodecLab(id,name);
+                found=id;
+            }
+            check(found>0,"private lab not found");
+            return found;
+        }
         void requireCodecLab(int id,String name) throws Exception {
             Object d=info.invoke(manager,id);
             check(id>0 && d!=null,"lab display unavailable");
@@ -108,6 +124,12 @@ final class Screens {
             check(c.getField("displayId").getInt(d)==id && c.getField("ownerUid").getInt(d)==2000
                     && (c.getField("flags").getInt(d)&android.view.Display.FLAG_PRIVATE)!=0
                     && name.equals(c.getField("name").get(d)),"invalid lab display");
+        }
+        Map<Integer,Mode> laboratory(int id,String name) throws Exception {
+            requireCodecLab(id,name);
+            Mode selected=source(id);
+            pinLab(selected,name);
+            return Collections.singletonMap(id,selected);
         }
         Map<Integer,Mode> snapshot() throws ReflectiveOperationException {
             Map<Integer,Mode> result=new TreeMap<>();

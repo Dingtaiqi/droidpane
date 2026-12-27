@@ -1,9 +1,9 @@
 //! One device-wide playback mix per process. Its own authenticated deployment,
 //! reader and cancellation scope keep denial, disconnection and back-pressure
 //! independent of video. Neither the PCM nor a device's media titles are logged.
-use crate::{adb::Adb, control, session::Session, telemetry::Clock};
+use crate::{control, session::DisplayLink, telemetry::Clock};
 use anyhow::{Result, ensure};
-use droidlink_proto::audio::{PACKET_BYTES, PACKET_US, Stream};
+use droidlink_proto::audio::{Mode, PACKET_BYTES, PACKET_US, Request, Stream};
 use std::{
     sync::{
         Arc, Mutex,
@@ -84,8 +84,8 @@ pub struct Receiver {
 }
 impl Receiver {
     pub fn spawn(
-        adb: Adb,
-        jar: Option<String>,
+        target: DisplayLink,
+        mode: Mode,
         status: Status,
         mut consume: impl FnMut(u64, Option<Instant>, &[u8]) + Send + 'static,
         stop_playback: impl FnOnce() + Send + 'static,
@@ -96,8 +96,7 @@ impl Receiver {
             .name("system-audio".into())
             .spawn(move || {
                 control::scoped(local, || {
-                    let result =
-                        Self::read(&adb, jar.as_deref(), &status, &mut consume, stop_playback);
+                    let result = Self::read(&target, mode, &status, &mut consume, stop_playback);
                     if let Err(e) = result
                         && !control::cancelled()
                     {
@@ -112,13 +111,17 @@ impl Receiver {
     }
 
     fn read(
-        adb: &Adb,
-        jar: Option<&str>,
+        target: &DisplayLink,
+        mode: Mode,
         status: &Status,
         consume: &mut impl FnMut(u64, Option<Instant>, &[u8]),
         stop_playback: impl FnOnce(),
     ) -> Result<()> {
-        let mut session = match Session::open(adb, jar) {
+        let request = Request {
+            mode,
+            lab: target.is_lab(),
+        };
+        let mut session = match target.open() {
             Ok(session) => session,
             Err(e) => {
                 stop_playback();
@@ -131,7 +134,7 @@ impl Receiver {
         let io = &mut session.io;
         io.set_read_timeout(Some(Duration::from_secs(5)))?;
         let clock = Clock::sync(io)?;
-        let mut stream = Stream::start(io)?;
+        let mut stream = Stream::start_with(io, request)?;
         let mut pcm = Vec::with_capacity(PACKET_BYTES);
         status.set(State::Ready);
         let mut packets = 0u64;
@@ -163,14 +166,16 @@ impl Receiver {
             packets += 1;
             consume(pts, origin, &pcm);
         };
-        println!(
-            "audio_rx packets={packets} discontinuities={discontinuities} timed={timed} capture_to_host_mean_us={} bytes={} gap_p50_ms={} gap_p95_ms={} gap_p99_ms={} max_gap_us={}",
+        crate::report!(
+            "audio_rx packets={packets} discontinuities={discontinuities} timed={timed} capture_to_host_mean_us={} bytes={} gap_p50_ms={} gap_p95_ms={} gap_p99_ms={} max_gap_us={} audio_mode={} isolated={}",
             total_us / u128::from(timed.max(1)),
             packets * PACKET_BYTES as u64,
             gaps.percentile(50),
             gaps.percentile(95),
             gaps.percentile(99),
-            gaps.max_us
+            gaps.max_us,
+            request.mode.label(),
+            request.lab
         );
         result
     }

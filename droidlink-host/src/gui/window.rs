@@ -2,8 +2,9 @@
 //! borrow across a call that may synchronously send another window message.
 use super::{
     input::{Action, Characters, Coord, InputQueue, Phase, key_code},
-    layout::{Bounds, Startup, Viewport},
+    layout::{Bounds, Viewport},
     native,
+    tiling::{Cell, Pane, Screen},
 };
 use anyhow::{Result, ensure};
 use droidlink_proto::controls::{self, Command};
@@ -19,15 +20,17 @@ use windows::{
         Graphics::{
             Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
             Gdi::{
-                BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromWindow, ScreenToClient,
+                BLACK_BRUSH, EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, HBRUSH, HDC,
+                HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+                MonitorFromWindow, ScreenToClient,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{
                 AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+                GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+                SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
@@ -42,7 +45,13 @@ use windows::{
 struct State {
     quit: bool,
     resize: Option<(u32, u32)>,
-    startup: Option<Startup>,
+    owner: Option<HWND>,
+    pane: Option<Pane>,
+    cell: Option<Cell>,
+    revision: u64,
+    moving: bool,
+    placing: bool,
+    release: bool,
     saved: Option<(i32, WINDOWPLACEMENT, Option<Bounds>)>,
     input: Option<InputQueue>,
     upload: Option<SyncSender<Vec<PathBuf>>>,
@@ -50,6 +59,10 @@ struct State {
     drag: Option<Drag>,
     text: Characters,
     capture: bool,
+    record: bool,
+    profile: Option<u8>,
+    tile: bool,
+    next_monitor: bool,
     mute: bool,
     volume_delta: i32,
     hide_stats: bool,
@@ -83,6 +96,31 @@ pub fn audio_keys() -> (bool, i32) {
             std::mem::take(&mut s.volume_delta),
         )
     })
+}
+pub fn take_record() -> bool {
+    state(|s| std::mem::take(&mut s.record))
+}
+pub fn take_profile() -> Option<u8> {
+    state(|s| s.profile.take())
+}
+pub fn lab_key(hwnd: HWND, key: usize) -> Result<()> {
+    ensure!(
+        matches!(key, 0x31..=0x33 | 0x52 | 0x54 | 0x4e),
+        "invalid lab key"
+    );
+    unsafe {
+        ensure!(
+            !IsWindowVisible(hwnd).as_bool() && GetKeyState(i32::from(VK_CONTROL.0)) >= 0,
+            "lab key requires hidden owner without Ctrl"
+        );
+        SendMessageW(
+            hwnd,
+            WM_SYSKEYDOWN,
+            Some(WPARAM(key)),
+            Some(LPARAM(1 << 29)),
+        );
+    }
+    Ok(())
 }
 pub fn take_capture() -> bool {
     state(|st| std::mem::take(&mut st.capture))
@@ -246,9 +284,30 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
     }
     if alt && !ctrl {
         match vk {
-            0x46 | 0x48 | 0x42 | 0x53 | 0x49 | 0x4f | 0x4d | 0xbb | 0xbd | 0x6b | 0x6d => {
+            0x31..=0x33
+            | 0x52
+            | 0x54
+            | 0x4e
+            | 0x46
+            | 0x48
+            | 0x42
+            | 0x53
+            | 0x49
+            | 0x4f
+            | 0x4d
+            | 0xbb
+            | 0xbd
+            | 0x6b
+            | 0x6d => {
                 if !repeating {
                     match vk {
+                        0x31..=0x33 => state(|s| s.profile = Some((vk - 0x30) as u8)),
+                        0x52 => state(|s| s.record = !s.record),
+                        0x54 => state(|s| {
+                            s.tile = true;
+                            s.release = shift;
+                        }),
+                        0x4e => state(|s| s.next_monitor = true),
                         0x46 => toggle(hwnd),
                         0x48 => key(3, 0),
                         0x42 => key(4, 0),
@@ -388,13 +447,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 _ => status("Drop refused or queue full"),
             }
         }
+        WM_ENTERSIZEMOVE => state(|s| s.moving = true),
+        WM_EXITSIZEMOVE => {
+            state(|s| s.moving = false);
+            pin(hwnd);
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => state(|s| s.tile = true),
         WM_DPICHANGED if lp.0 != 0 => {
             // The suggested RECT is only valid inside the message handler.
             let r = unsafe { *(lp.0 as *const RECT) };
-            if state(|st| st.saved.is_none()) {
-                let work = monitor(hwnd, false);
+            if state(|st| st.saved.is_none() && !st.placing) {
+                let display = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+                let work = screen(display).map_or_else(|| monitor(hwnd, false), |m| m.work);
                 let b = bounds(r);
                 place(hwnd, b.place(work, (b.w, b.h), 0, false));
+                if state(|s| s.cell.is_some_and(|c| c.manual) && !s.moving) {
+                    pin(hwnd);
+                } else {
+                    state(|s| s.tile = true);
+                }
             }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -428,6 +499,7 @@ fn monitor(hwnd: HWND, full: bool) -> Bounds {
     bounds(if full { m.rcMonitor } else { m.rcWork })
 }
 fn place(hwnd: HWND, r: Bounds) {
+    state(|s| s.placing = true);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -439,6 +511,7 @@ fn place(hwnd: HWND, r: Bounds) {
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
+    state(|s| s.placing = false);
 }
 fn toggle(hwnd: HWND) {
     let prior = state(|st| st.saved.take());
@@ -489,16 +562,15 @@ pub fn fit(hwnd: HWND, w: u32, h: u32, initial: bool) -> Result<(u32, u32)> {
     unsafe {
         if state(|st| st.saved.is_none()) && !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
         {
-            let work = monitor(hwnd, false);
+            let cell = state(|s| s.cell);
+            if cell.is_some_and(|c| c.manual) || state(|s| s.moving) {
+                return client(hwnd);
+            }
+            let work = cell.map_or_else(|| monitor(hwnd, false), |c| c.area);
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
             let old = bounds(rect);
-            let (work, initial) = state(|st| {
-                st.startup
-                    .as_ref()
-                    .map_or((work, initial), |s| s.area(work, old, initial))
-            });
-            let dpi = GetDpiForWindow(hwnd).max(96);
+            let dpi = cell.map_or_else(|| GetDpiForWindow(hwnd).max(96), |c| c.dpi);
             let mut border = RECT::default();
             let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
             AdjustWindowRectExForDpi(&mut border, style, false, WINDOW_EX_STYLE(0), dpi)?;
@@ -549,12 +621,16 @@ pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
             DispatchMessageW(&msg);
         }
     }
+    refresh();
     state(|st| (st.quit, st.resize.take()))
 }
 
 pub struct Window(pub HWND);
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(pane) = state(|s| s.pane.take()) {
+            pane.close();
+        }
         unsafe {
             let _ = DestroyWindow(self.0);
         }
@@ -568,11 +644,13 @@ impl Window {
         h: u32,
         hidden: bool,
         live: bool,
-        pane: (usize, usize),
+        pane: Option<Pane>,
     ) -> Result<Self> {
         state(|st| {
             *st = State {
-                startup: Startup::new(pane, hidden),
+                revision: pane.as_ref().map_or(0, Pane::revision),
+                cell: pane.as_ref().and_then(Pane::cell),
+                pane,
                 ..State::default()
             }
         });
@@ -635,17 +713,13 @@ impl Window {
                 native::allow_files(hwnd);
             }
             if !hidden {
-                fit(hwnd, w, h, true)?;
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                if state(|st| st.startup.is_some()) {
-                    let mut actual = RECT::default();
-                    GetWindowRect(hwnd, &mut actual)?;
-                    state(|st| {
-                        if let Some(s) = &mut st.startup {
-                            s.shown_at(bounds(actual));
-                        }
-                    });
+                state(|s| s.owner = Some(hwnd));
+                if let Some(cell) = state(|s| s.cell.filter(|c| c.manual)) {
+                    place(hwnd, cell.area);
+                } else {
+                    fit(hwnd, w, h, true)?;
                 }
+                let _ = ShowWindow(hwnd, SW_SHOW);
             } else {
                 let (x, y) = client(hwnd)?;
                 ensure!(x > 0 && y > 0, "hidden client has no extent");
@@ -663,6 +737,21 @@ pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
     ensure!(
         !unsafe { IsWindowVisible(hwnd) }.as_bool(),
         "UI test window is visible"
+    );
+    lab_key(hwnd, 0x52)?;
+    ensure!(take_record() && !take_record(), "Alt+R");
+    for level in 1..=3 {
+        lab_key(hwnd, 0x30 + level)?;
+        ensure!(
+            take_profile() == Some(level as u8) && take_profile().is_none(),
+            "profile hotkey"
+        );
+    }
+    lab_key(hwnd, 0x54)?;
+    lab_key(hwnd, 0x4e)?;
+    ensure!(
+        state(|s| std::mem::take(&mut s.tile) && std::mem::take(&mut s.next_monitor)),
+        "layout hotkeys"
     );
     let stats = stats_enabled();
     alt(0x49);
@@ -724,6 +813,130 @@ pub fn exercise_input(hwnd: HWND) -> Result<bool> {
             );
         }
     }
-    println!("lab_win32 WM_KEYDOWN=2 WM_KEYUP=2 WM_MOUSEWHEEL=2 hidden=true");
+    crate::report!("lab_win32 WM_KEYDOWN=2 WM_KEYUP=2 WM_MOUSEWHEEL=2 hidden=true");
     Ok(true)
+}
+
+fn screen(handle: HMONITOR) -> Option<Screen> {
+    let mut m = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut dpi, mut y) = (0, 0);
+    unsafe {
+        if !GetMonitorInfoW(handle, &mut m).as_bool() {
+            return None;
+        }
+        if GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut y).is_err() {
+            dpi = GetDpiForSystem();
+        }
+    }
+    let work = bounds(m.rcWork);
+    (work.w > 0 && work.h > 0).then_some(Screen {
+        work,
+        dpi: dpi.clamp(48, 768),
+    })
+}
+
+pub fn monitors() -> Result<Vec<Screen>> {
+    unsafe extern "system" fn collect(
+        handle: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        context: LPARAM,
+    ) -> windows::core::BOOL {
+        // SAFETY: EnumDisplayMonitors is synchronous. Only this callback
+        // has access to the vector while the enumeration is running.
+        if let Some(display) = screen(handle) {
+            unsafe {
+                (&mut *(context.0 as *mut Vec<Screen>)).push(display);
+            }
+        }
+        true.into()
+    }
+    let mut result = Vec::<Screen>::new();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM((&mut result as *mut Vec<Screen>) as isize),
+        )
+        .ok()?;
+    }
+    result.sort_by_key(|s| {
+        let r = s.work;
+        let primary = r.x <= 0 && r.y <= 0 && r.x + r.w > 0 && r.y + r.h > 0;
+        (!primary, r.x, r.y)
+    });
+    result.dedup_by_key(|s| s.work);
+    ensure!(!result.is_empty(), "no monitor work areas");
+    Ok(result)
+}
+
+fn pin(hwnd: HWND) {
+    let Some(pane) = state(|s| s.pane.clone().filter(|_| s.saved.is_none())) else {
+        return;
+    };
+    let mut rect = RECT::default();
+    unsafe {
+        if IsZoomed(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut rect).is_err()
+        {
+            return;
+        }
+        pane.pin(bounds(rect), GetDpiForWindow(hwnd).clamp(48, 768));
+    }
+    state(|s| s.cell = pane.cell());
+}
+
+fn refresh() {
+    let Some((hwnd, pane)) = state(|s| {
+        if s.moving || s.saved.is_some() {
+            return None;
+        }
+        s.owner.zip(s.pane.clone())
+    }) else {
+        return;
+    };
+    if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    let (tile, next, release) = state(|s| {
+        (
+            std::mem::take(&mut s.tile),
+            std::mem::take(&mut s.next_monitor),
+            std::mem::take(&mut s.release),
+        )
+    });
+    if tile || next {
+        match monitors() {
+            Ok(areas) => pane.retile(areas, next, release),
+            Err(_) => status("Unable to enumerate displays"),
+        }
+    }
+    let revision = pane.revision();
+    if state(|s| s.revision == revision) {
+        return;
+    }
+    let cell = pane.cell();
+    state(|s| {
+        s.revision = revision;
+        s.cell = cell;
+    });
+    match cell {
+        Some(c) if !c.manual => {
+            // Keep geometry inside the assigned physical work area through
+            // any DPI transition. WM_SIZE resizes the swap chain normally.
+            let (w, h) = state(|s| s.view.map(|(_, w, h)| (w, h)))
+                .unwrap_or((c.area.w as u32, c.area.h as u32));
+            if let Err(e) = fit(hwnd, w, h, true) {
+                eprintln!("window layout: {e:#}");
+            }
+        }
+        None => status("No free work area for this window"),
+        _ => {}
+    }
 }

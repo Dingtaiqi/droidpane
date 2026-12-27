@@ -1,9 +1,11 @@
-//! Non-fragmented ISO BMFF recording. The media payload is streamed to disk
-//! once. Only sample indexes and a bounded amount of pre-roll stay in RAM.
+//! ISO BMFF recording. Classic files keep an index until finalization.
+//! Fragmented files checkpoint bounded groups of samples as they arrive.
 //! The live encoder requests zero B frames, so decode and presentation order
 //! coincide and every video sample has its own nonzero decode duration.
 mod config;
+mod fragment;
 mod index;
+use fragment::Fragments;
 #[cfg(test)]
 mod tests;
 
@@ -68,7 +70,24 @@ impl Pcm {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Mp4,
+    Fmp4,
+}
+impl std::str::FromStr for Format {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "mp4" => Ok(Self::Mp4),
+            "fmp4" => Ok(Self::Fmp4),
+            _ => anyhow::bail!("recording format must be mp4 or fmp4"),
+        }
+    }
+}
 pub struct Muxer {
+    fragments: Option<Fragments>,
     file: BufWriter<File>,
     hevc: bool,
     nominal: u32,
@@ -85,20 +104,28 @@ pub struct Muxer {
 }
 
 impl Muxer {
+    #[cfg(test)]
     pub fn new(file: File, codec: u32, fps: u32) -> Result<Self> {
+        Self::open(file, codec, fps, Format::Mp4, false)
+    }
+    pub fn open(file: File, codec: u32, fps: u32, format: Format, audio: bool) -> Result<Self> {
         ensure!(
             codec <= 1 && (1..=240).contains(&fps),
             "invalid MP4 codec or frame rate"
         );
         ensure!(file.metadata()?.len() == 0, "MP4 output must be empty");
         let mut file = BufWriter::with_capacity(256 << 10, file);
-        let ftyp = index::ftyp(codec == 1)?;
+        let fragmented = format == Format::Fmp4;
+        let ftyp = index::ftyp(codec == 1, fragmented)?;
         file.write_all(&ftyp)?;
         let mdat = ftyp.len() as u64;
-        file.write_all(&1u32.to_be_bytes())?;
-        file.write_all(b"mdat")?;
-        file.write_all(&0u64.to_be_bytes())?;
+        if !fragmented {
+            file.write_all(&1u32.to_be_bytes())?;
+            file.write_all(b"mdat")?;
+            file.write_all(&0u64.to_be_bytes())?;
+        }
         Ok(Self {
+            fragments: fragmented.then(|| Fragments::new(audio)),
             file,
             hevc: codec == 1,
             nominal: (VIDEO_HZ + fps / 2) / fps,
@@ -122,7 +149,12 @@ impl Muxer {
             self.frames.len() < u32::MAX as usize,
             "MP4 video index exhausted"
         );
-        let config = config::convert(self.hevc, annex_b, &mut self.sample)?;
+        let config = config::convert(
+            self.hevc,
+            annex_b,
+            &mut self.sample,
+            self.fragments.is_some(),
+        )?;
         let key = config.is_some();
         let description = if let Some(config) = config {
             let next = Description {
@@ -130,7 +162,16 @@ impl Muxer {
                 height,
                 config,
             };
-            if let Some(i) = self.descriptions.iter().position(|d| *d == next) {
+            if self.fragments.is_some() {
+                // In-band parameter sets allow decoder changes without
+                // seeking back to patch an already durable movie header.
+                if self.descriptions.is_empty() {
+                    self.descriptions.push(next);
+                } else {
+                    self.descriptions[0] = next;
+                }
+                1
+            } else if let Some(i) = self.descriptions.iter().position(|d| *d == next) {
                 i as u32 + 1
             } else {
                 let n = u32::try_from(self.descriptions.len() + 1)?;
@@ -151,7 +192,7 @@ impl Muxer {
             n
         };
         let size = u32::try_from(self.sample.len())?;
-        self.file.write_all(&self.sample)?;
+
         if let Some(last) = self.frames.last_mut() {
             // A restarted codec can repeat or reset PTS. Do not manufacture
             // an enormous unsigned delta or a zero-duration video sample.
@@ -162,6 +203,18 @@ impl Muxer {
             }
         } else {
             self.first_pts = pts_us;
+            if self.fragments.is_some() {
+                self.file.write_all(&index::movie(self, 0)?)?;
+            }
+        }
+        if let Some(f) = &self.fragments {
+            if f.due(&self.frames) {
+                self.checkpoint(false)?;
+            }
+            let f = self.fragments.as_mut().unwrap();
+            f.video.extend_from_slice(&self.sample);
+        } else {
+            self.file.write_all(&self.sample)?;
         }
         self.last_pts = pts_us;
         self.frames.push(Frame {
@@ -241,6 +294,16 @@ impl Muxer {
             .samples
             .checked_add(frames)
             .context("MP4 PCM sample count exceeds 32 bits")?;
+        if let Some(f) = &mut self.fragments {
+            ensure!(f.audio_enabled, "PCM supplied to video-only recording");
+            ensure!(
+                f.pcm.len() + data.len() <= (AUDIO_HZ * PCM_BYTES * 6) as usize,
+                "video stalled, PCM exceeded fragment bound"
+            );
+            f.pcm.extend_from_slice(data);
+            track.samples = samples;
+            return Ok(());
+        }
         self.file.write_all(data)?;
         if let Some(last) = track.chunks.last_mut()
             && last.offset + u64::from(last.samples) * u64::from(PCM_BYTES) == self.position
@@ -260,6 +323,9 @@ impl Muxer {
 
     pub fn finish(mut self) -> Result<()> {
         ensure!(!self.frames.is_empty(), "no video samples to finalize");
+        if self.fragments.is_some() {
+            return self.checkpoint(true);
+        }
         let duration = self.frames.iter().map(|s| u64::from(s.duration)).sum();
         self.audio.trim(duration);
         let moov = index::movie(&self, duration)?;

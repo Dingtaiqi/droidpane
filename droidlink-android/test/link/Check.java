@@ -48,10 +48,10 @@ public final class Check {
                 catch(IOException expected){return;}
             }
             if(args[0].equals("wire")){
-                for(int kind:new int[]{PING,ACK,END,GET_CLIP,SET_CLIP,STREAM,TOUCH,PUSH,PULL,FILE_GET,FILE_PUT,PROCEED,BLOCK,DIGEST}){
+                for(int kind:new int[]{PING,ACK,END,GET_CLIP,SET_CLIP,STREAM,TOUCH,PUSH,PULL,FILE_GET,FILE_PUT,PROCEED,BLOCK,DIGEST,PROFILE,ADAPTIVE_AUDIO,LAB_AUDIO}){
                     w.read().expect(kind,7,99);w.empty(ACK,7,99);
                 }
-                for(int[] pair:new int[][]{{PONG,0},{DISPLAY,24},{STAMP,8},{VIDEO,17},{PREFIX,40}}){
+                for(int[] pair:new int[][]{{PONG,0},{DISPLAY,24},{STAMP,8},{VIDEO,17},{PREFIX,40},{PROFILE_STATUS,16}}){
                     w.send(pair[0],0,7,99,123,new byte[pair[1]],pair[1]);
                 }
                 w.send(ERROR,0,0,0,0,"diagnostic".getBytes(java.nio.charset.StandardCharsets.UTF_8),10);

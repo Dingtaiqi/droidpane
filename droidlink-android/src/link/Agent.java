@@ -29,7 +29,7 @@ public final class Agent {
             check(seq<5,"too many clock samples");
         }
         check(r.seq==0,"bad first sequence");
-        check(expectedLab==null || (r.display>0 && (r.type==STREAM || r.type==LIVE_TOUCH)),
+        check(expectedLab==null || r.type==LAB_AUDIO || (r.display>0 && (r.type==STREAM || r.type==LIVE_TOUCH)),
                 "unexpected lab command");
         switch(r.type){
             case FILE_PUT: case FILE_GET:
@@ -40,7 +40,8 @@ public final class Agent {
                 channel.setSoTimeout(0);
                 new Input(r.display,expectedLab).runLive(w,r);
                 break;
-            case AUDIO: Playback.stream(w,r);break;
+            case AUDIO: case ADAPTIVE_AUDIO: case LAB_AUDIO:
+                Playback.stream(w,r,expectedLab);break;
             case STREAM:
                 channel.setSoTimeout(0);
                 Capture.stream(w,r,expectedLab);break;

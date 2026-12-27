@@ -254,3 +254,102 @@ fn sparse_mdat_beyond_four_gib_and_long_track_durations_use_64_bits() -> Result<
     assert_eq!(u64_at(atom(table, b"co64"), 8), beyond);
     Ok(())
 }
+
+#[test]
+fn fragmented_prefix_is_durable_before_finish_and_carries_in_band_sets() -> Result<()> {
+    let (path, file) = temp()?;
+    let mut m = Muxer::open(file, 0, 25, Format::Fmp4, true)?;
+    let mut first_prefix = vec![];
+    for n in 0..=26 {
+        let (w, h) = if n < 13 { (640, 360) } else { (360, 640) };
+        let t = 1_000_000 + n * 40_000;
+        m.video(t, w, h, if n % 13 == 0 { IDR } else { P })?;
+        if n == 13 {
+            first_prefix = fs::read(&path.0)?;
+            assert_eq!(atoms(&first_prefix, b"moof").len(), 1);
+            assert_eq!(atoms(&first_prefix, b"mdat").len(), 1);
+        }
+        for i in 0..4 {
+            m.audio(t + 5_000 + i * 10_000, PCM)?;
+        }
+    }
+    let prefix = fs::read(&path.0)?;
+    assert!(prefix.starts_with(&first_prefix));
+    assert_eq!(atoms(&prefix, b"moof").len(), 2);
+    assert_eq!(atoms(&prefix, b"mdat").len(), 2);
+    let movie = atom(&prefix, b"moov");
+    assert_eq!(atoms(atom(movie, b"mvex"), b"trex").len(), 2);
+    let tracks = atoms(movie, b"trak");
+    assert_eq!(tracks.len(), 2);
+    let video = stbl(tracks[0]);
+    assert_eq!(words(atom(video, b"stsz")), [0, 0, 0]);
+    assert_eq!(words(atom(video, b"stts")), [0, 0]);
+    let stsd = atom(video, b"stsd");
+    let avc = atom(&stsd[8..], b"avc3");
+    assert_eq!(&avc[24..28], &[2, 128, 1, 104]);
+    assert_eq!(
+        atoms(&atom(stbl(tracks[1]), b"stsd")[8..], b"ipcm").len(),
+        1
+    );
+    for (i, (head, media)) in atoms(&prefix, b"moof")
+        .iter()
+        .zip(atoms(&prefix, b"mdat"))
+        .enumerate()
+    {
+        assert_eq!(words(atom(head, b"mfhd")), [0, i as u32 + 1]);
+        let runs = atoms(head, b"traf");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(words(atom(runs[0], b"tfhd")), [0x020000, 1]);
+        assert_eq!(words(atom(runs[1], b"tfhd")), [0x020018, 2, 1, 4]);
+        assert_eq!(u64_at(atom(runs[0], b"tfdt"), 4), 520_000 * i as u64);
+        assert_eq!(
+            u64_at(atom(runs[1], b"tfdt"), 4),
+            if i == 0 { 240 } else { 24960 }
+        );
+        let video = words(atom(runs[0], b"trun"));
+        assert_eq!(&video[..3], &[0x701, 13, head.len() as u32 + 16]);
+        assert_eq!(
+            &video[3..9],
+            &[40_000, 21, 0x02000000, 40_000, 6, 0x01010000]
+        );
+        assert_eq!(&media[..5], &[0, 0, 0, 5, 0x67]);
+        let audio = words(atom(runs[1], b"trun"));
+        assert_eq!(
+            audio,
+            [
+                1,
+                if i == 0 { 24720 } else { 24960 },
+                video[2] + 21 + 12 * 6
+            ]
+        );
+        assert_eq!(&media[93..97], &[0x2a; 4]);
+        assert_eq!(media.len(), 93 + audio[1] as usize * 4);
+    }
+    m.finish()?;
+    let done = fs::read(&path.0)?;
+    assert!(done.starts_with(&prefix));
+    assert_eq!(atoms(&done, b"moof").len(), 3);
+    assert_eq!(atoms(&done, b"mdat").len(), 3);
+    let tail = atoms(&done, b"moof")[2];
+    assert_eq!(u32_at(atom(atoms(tail, b"traf")[1], b"trun"), 4), 1920);
+    Ok(())
+}
+
+#[test]
+fn fragmented_single_video_track_survives_abrupt_drop() -> Result<()> {
+    let (path, file) = temp()?;
+    let mut m = Muxer::open(file, 0, 30, Format::Fmp4, false)?;
+    m.video(1_000_000, 640, 360, IDR)?;
+    m.video(1_500_000, 640, 360, P)?;
+    assert!(m.audio(1_600_000, PCM).is_err());
+    drop(m);
+    let data = fs::read(&path.0)?;
+    assert_eq!(atoms(atom(&data, b"moov"), b"trak").len(), 1);
+    let video = atom(atom(&data, b"moof"), b"traf");
+    assert_eq!(u32_at(atom(video, b"trun"), 4), 1);
+    assert_eq!(atom(&data, b"mdat").len(), 21);
+    assert_eq!("fmp4".parse::<Format>()?, Format::Fmp4);
+    assert_eq!("mp4".parse::<Format>()?, Format::Mp4);
+    assert!("webm".parse::<Format>().is_err());
+    Ok(())
+}

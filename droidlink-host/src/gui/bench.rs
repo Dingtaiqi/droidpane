@@ -1,4 +1,4 @@
-//! Local, file-free decode -> D3D11 flip-model benchmarks. One case per run.
+//! Local decode -> D3D11 flip-model benchmarks and an offline muxer probe.
 //! FFmpeg only synthesizes the compressed fixture. The reported path comes
 //! from the surfaces that the renderer actually consumed.
 use super::color::PATCHES;
@@ -92,6 +92,9 @@ fn encode(
             }
             "libx264" | "libx265" => {
                 cmd.args(["-preset", "ultrafast", "-tune", "zerolatency"]);
+                if encoder == "libx265" {
+                    cmd.args(["-x265-params", "open-gop=0:repeat-headers=1:pools=2"]);
+                }
             }
             _ => {}
         }
@@ -188,11 +191,11 @@ pub(super) fn probe(renderer: &mut D3D11Renderer, frame: &DecodedFrame) -> Resul
         }
         observed.push(format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
     }
-    println!(
+    crate::report!(
         "color_source yuv={} max_code_error={source_error}",
         decoded.join(",")
     );
-    println!(
+    crate::report!(
         "color_probe path={} matrix={} range={} output=rgb-full reference=bt709-limited rgb={} max_error={} tolerance=12",
         renderer.path(),
         if frame.color_space.bt709 {
@@ -405,7 +408,7 @@ pub fn run(
         "mixed"
     };
     let vp = renderer.last_viewport();
-    println!(
+    crate::report!(
         concat!(
             "bench decoder={} renderer={} codec={} size={}x{} viewport={}x{} encoder={} requested={} path={} ",
             "encoded={frames} rendered={} warmup={WARMUP} direct={} upload={} bgra={} vsync={vsync} ",
@@ -455,4 +458,45 @@ pub fn run(
         "decoded color probe failed, see color_probe"
     );
     Ok(())
+}
+
+/// A real-time writer for crash tests. This branch never opens a window,
+/// endpoint, agent, ADB forward or input channel. Only generated frames and
+/// PCM silence reach the same asynchronous writer used for live sessions.
+pub fn record_probe(
+    path: &std::path::Path,
+    codec: Codec,
+    format: crate::mp4::Format,
+) -> Result<()> {
+    use droidlink_proto::{Header, Kind, audio::PACKET_BYTES, gop::Gop};
+    let (width, height) = (640, 360);
+    let (aus, encoder) = encode(codec, width, height, 240)?;
+    let codec = u32::from(codec == Codec::Hevc);
+    let mut gop = Gop::new(codec)?;
+    let mode = crate::video::Geometry {
+        width,
+        height,
+        native_width: width,
+        native_height: height,
+        rotation: 0,
+    };
+    let rec = crate::recording::Recording::open(path, codec, 60, format, true)?;
+    let mut previous = None;
+    let start = Instant::now();
+    let mut next_pcm = 0;
+    crate::report!("record_probe encoder={encoder} codec={codec} frames=240 silent=true");
+    for (i, au) in aus.iter().enumerate() {
+        let pts = i as u64 * 1_000_000 / 60;
+        std::thread::sleep(Duration::from_micros(pts).saturating_sub(start.elapsed()));
+        while next_pcm < (i as u64 + 1) * 1_000_000 / 60 {
+            rec.feed.audio(1_000_000 + next_pcm, &[0; PACKET_BYTES]);
+            next_pcm += 10_000;
+        }
+        ensure!(
+            gop.push(Header::new(Kind::Video, 1, i as u32), au)?,
+            "probe lost a complete access unit"
+        );
+        rec.feed.video(mode, 1_000_000 + pts, &gop, &mut previous);
+    }
+    rec.finish()
 }

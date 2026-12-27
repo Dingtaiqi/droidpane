@@ -64,20 +64,23 @@ impl Boxes {
     }
 }
 
-pub(super) fn ftyp(hevc: bool) -> Result<Vec<u8>> {
+pub(super) fn ftyp(hevc: bool, fragmented: bool) -> Result<Vec<u8>> {
     let mut b = Boxes::default();
     b.atom(b"ftyp", |b| {
         b.bytes(b"isom");
         b.u32(0x200);
         b.bytes(b"isomiso6mp41");
-        b.bytes(if hevc { b"hvc1" } else { b"avc1" });
+        b.bytes(entry_tag(hevc, fragmented));
         Ok(())
     })?;
     Ok(b.0)
 }
 pub(super) fn movie(m: &Muxer, duration: u64) -> Result<Vec<u8>> {
     let mut b = Boxes::default();
-    let has_audio = m.audio.samples != 0;
+    let has_audio = m
+        .fragments
+        .as_ref()
+        .map_or(m.audio.samples != 0, |f| f.audio_enabled);
     b.atom(b"moov", |b| {
         b.full(b"mvhd", 1 << 24, |b| {
             b.timing(VIDEO_HZ, duration);
@@ -91,7 +94,20 @@ pub(super) fn movie(m: &Muxer, duration: u64) -> Result<Vec<u8>> {
         })?;
         Track::Video(m, duration).write(b)?;
         if has_audio {
-            Track::Audio(&m.audio).write(b)?;
+            Track::Audio(&m.audio, m.fragments.is_some()).write(b)?;
+        }
+        if m.fragments.is_some() {
+            b.atom(b"mvex", |b| {
+                for id in 1..=if has_audio { 2 } else { 1 } {
+                    b.full(b"trex", 0, |b| {
+                        b.u32(id);
+                        b.u32(1);
+                        b.bytes(&[0; 12]);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -100,7 +116,7 @@ pub(super) fn movie(m: &Muxer, duration: u64) -> Result<Vec<u8>> {
 
 enum Track<'a> {
     Video(&'a Muxer, u64),
-    Audio(&'a super::Pcm),
+    Audio(&'a super::Pcm, bool),
 }
 impl Track<'_> {
     fn write(&self, b: &mut Boxes) -> Result<()> {
@@ -109,7 +125,7 @@ impl Track<'_> {
                 let first = &m.descriptions[0];
                 (1, VIDEO_HZ, *time, 0, *time, first.width, first.height)
             }
-            Self::Audio(a) => (
+            Self::Audio(a, _) => (
                 2,
                 AUDIO_HZ,
                 u64::from(a.samples),
@@ -119,7 +135,7 @@ impl Track<'_> {
                 0,
             ),
         };
-        let audio = matches!(self, Self::Audio(_));
+        let audio = matches!(self, Self::Audio(..));
         b.atom(b"trak", |b| {
             b.full(b"tkhd", (1 << 24) | 7, |b| {
                 b.bytes(&[0; 16]);
@@ -197,10 +213,13 @@ impl Track<'_> {
                 b.full(b"stsd", 0, |b| {
                     b.count(m.descriptions.len())?;
                     for d in &m.descriptions {
-                        visual(b, m.hevc, d)?;
+                        visual(b, m.hevc, m.fragments.is_some(), d)?;
                     }
                     Ok(())
                 })?;
+                if m.fragments.is_some() {
+                    return b.empty_tables();
+                }
                 b.full(b"stts", 0, |b| {
                     let runs = || m.frames.chunk_by(|a, b| a.duration == b.duration);
                     b.count(runs().count())?;
@@ -231,7 +250,7 @@ impl Track<'_> {
                 })?;
                 b.offsets(m.frames.iter().map(|s| s.offset))
             }
-            Self::Audio(a) => {
+            Self::Audio(a, fragmented) => {
                 b.full(b"stsd", 0, |b| {
                     b.u32(1);
                     b.atom(b"ipcm", |b| {
@@ -249,6 +268,9 @@ impl Track<'_> {
                         })
                     })
                 })?;
+                if *fragmented {
+                    return b.empty_tables();
+                }
                 b.full(b"stts", 0, |b| {
                     b.u32(1);
                     b.u32(a.samples);
@@ -267,6 +289,18 @@ impl Track<'_> {
     }
 }
 impl Boxes {
+    fn empty_tables(&mut self) -> Result<()> {
+        for tag in [b"stts", b"stsc", b"stsz", b"stco"] {
+            self.full(tag, 0, |b| {
+                if tag == b"stsz" {
+                    b.u32(0);
+                }
+                b.u32(0);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     fn chunk_runs(&mut self, chunks: impl Iterator<Item = (u32, u32)>) -> Result<()> {
         self.full(b"stsc", 0, |b| {
             let count = b.0.len();
@@ -297,8 +331,17 @@ impl Boxes {
     }
 }
 
-fn visual(b: &mut Boxes, hevc: bool, d: &Description) -> Result<()> {
-    b.atom(if hevc { b"hvc1" } else { b"avc1" }, |b| {
+fn entry_tag(hevc: bool, fragmented: bool) -> Tag {
+    match (hevc, fragmented) {
+        (true, true) => b"hev1",
+        (false, true) => b"avc3",
+        (true, false) => b"hvc1",
+        (false, false) => b"avc1",
+    }
+}
+
+fn visual(b: &mut Boxes, hevc: bool, fragmented: bool, d: &Description) -> Result<()> {
+    b.atom(entry_tag(hevc, fragmented), |b| {
         b.bytes(&[0; 6]);
         b.u16(1);
         b.bytes(&[0; 16]);
@@ -329,4 +372,69 @@ fn visual(b: &mut Boxes, hevc: bool, d: &Description) -> Result<()> {
             Ok(())
         })
     })
+}
+
+/// Offsets in both runs are signed displacements from this moof. Fill
+/// them after writing both traf boxes so the optional audio run is accounted for.
+pub(super) fn moof(m: &Muxer, audio_samples: u32) -> Result<Vec<u8>> {
+    let f = m.fragments.as_ref().context("missing fragment state")?;
+    let mut b = Boxes::default();
+    let mut video_offset = 0;
+    let mut audio_offset = 0;
+    b.atom(b"moof", |b| {
+        b.full(b"mfhd", 0, |b| {
+            b.u32(f.sequence);
+            Ok(())
+        })?;
+        b.atom(b"traf", |b| {
+            b.full(b"tfhd", 0x020000, |b| {
+                b.u32(1);
+                Ok(())
+            })?;
+            b.full(b"tfdt", 1 << 24, |b| {
+                b.u64(f.video_time);
+                Ok(())
+            })?;
+            b.full(b"trun", 0x701, |b| {
+                b.count(m.frames.len())?;
+                video_offset = b.0.len();
+                b.u32(0);
+                for s in &m.frames {
+                    b.u32(s.duration);
+                    b.u32(s.size);
+                    b.u32(if s.key { 0x02000000 } else { 0x01010000 });
+                }
+                Ok(())
+            })
+        })?;
+        if audio_samples > 0 {
+            b.atom(b"traf", |b| {
+                // Each stereo frame has duration 1 at 48 kHz and size 4.
+                b.full(b"tfhd", 0x020018, |b| {
+                    b.u32(2);
+                    b.u32(1);
+                    b.u32(PCM_BYTES);
+                    Ok(())
+                })?;
+                b.full(b"tfdt", 1 << 24, |b| {
+                    b.u64(super::audio_ticks(m.audio.delay_us) + u64::from(f.audio_time));
+                    Ok(())
+                })?;
+                b.full(b"trun", 1, |b| {
+                    b.u32(audio_samples);
+                    audio_offset = b.0.len();
+                    b.u32(0);
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(())
+    })?;
+    let start = b.0.len() + 8;
+    b.0[video_offset..video_offset + 4].copy_from_slice(&i32::try_from(start)?.to_be_bytes());
+    if audio_samples > 0 {
+        b.0[audio_offset..audio_offset + 4]
+            .copy_from_slice(&i32::try_from(start + f.video.len())?.to_be_bytes());
+    }
+    Ok(b.0)
 }

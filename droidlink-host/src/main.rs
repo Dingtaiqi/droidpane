@@ -12,6 +12,8 @@ mod ipc;
 mod mapping;
 mod mp4;
 mod offline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod profile;
 mod recording;
 mod session;
 mod telemetry;
@@ -45,7 +47,8 @@ Agent (temporary shell JAR, no root)
   stream-bench [--seconds N] [options]   1..600 seconds, default 5
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
               [--codec h264|hevc] [--retries N] [--no-abr]
-              [--record FILE.mp4 [--audio]]   original video + optional PCM, new file
+              [--record FILE.mp4 | --record-dir DIR] [--record-format mp4|fmp4] [--audio]
+              [--audio-mode legacy|adaptive]
   ipc                               local Python client endpoint
   gui [options]                     native Windows D3D11 viewer/controller
 Privileged opt-in
@@ -124,12 +127,21 @@ impl Options {
     }
     fn stream(&self, params: &[&str], continuous: bool) -> Result<String> {
         let mut record = None;
+        let mut dir = None;
+        let mut format = None;
         let mut audio = false;
+        let mut audio_mode = None;
         let mut adaptive = self.jar.is_none();
         let mut pairs = Vec::new();
         let mut options = params;
         while !options.is_empty() {
             match options {
+                ["--audio-mode", value, rest @ ..] => {
+                    ensure!(audio_mode.is_none(), "choose one audio mode");
+                    audio_mode = Some(value.parse::<droidlink_proto::audio::Mode>()?);
+                    audio = true;
+                    options = rest;
+                }
                 ["--audio", rest @ ..] => {
                     audio = true;
                     options = rest;
@@ -142,9 +154,22 @@ impl Options {
                     adaptive = true;
                     options = rest;
                 }
+                ["--record-format", value, rest @ ..] => {
+                    ensure!(format.is_none(), "choose one recording format");
+                    format = Some(value.parse::<mp4::Format>()?);
+                    options = rest;
+                }
+                ["--record-dir", value, rest @ ..] => {
+                    ensure!(
+                        record.is_none() && dir.is_none() && !value.is_empty(),
+                        "choose one recording path"
+                    );
+                    dir = Some(std::path::Path::new(value));
+                    options = rest;
+                }
                 ["--record", file, rest @ ..] => {
                     ensure!(
-                        record.is_none() && !file.is_empty(),
+                        record.is_none() && dir.is_none() && !file.is_empty(),
                         "choose one recording path"
                     );
                     record = Some(std::path::Path::new(file));
@@ -158,19 +183,33 @@ impl Options {
             }
         }
         ensure!(
-            !audio || record.is_some(),
+            !audio || record.is_some() || dir.is_some(),
             "stream --audio requires --record, use gui --audio for playback"
+        );
+        ensure!(
+            format.is_none() || record.is_some() || dir.is_some(),
+            "--record-format requires --record or --record-dir"
         );
         let (c, retries) = self.stream_options(&pairs, continuous)?;
         let pinned = self.adb.pinned()?;
+        let generated = dir
+            .map(|p| recording::new_path(p, self.display))
+            .transpose()?;
         let recording = record
-            .map(|p| recording::Recording::create(p, c.codec, c.fps))
+            .or(generated.as_deref())
+            .map(|p| {
+                recording::Recording::open(p, c.codec, c.fps, format.unwrap_or_default(), audio)
+            })
             .transpose()?;
         let audio_worker = if audio {
             let feed = recording.as_ref().context("no recording")?.feed.clone();
             match audio_link::Receiver::spawn(
-                pinned.clone(),
-                self.jar.clone(),
+                session::DisplayLink::generic(pinned.clone(), self.jar.clone()),
+                audio_mode.unwrap_or(if self.jar.is_some() {
+                    droidlink_proto::audio::Mode::Legacy
+                } else {
+                    droidlink_proto::audio::Mode::Adaptive
+                }),
                 audio_link::Status::default(),
                 move |pts, _, data| feed.audio(pts, data),
                 || {},
@@ -188,6 +227,7 @@ impl Options {
             record: recording.as_ref().map(|r| &r.feed),
             adaptive,
             overwrites: None,
+            profile: None,
         };
         let result = self.run_stream(&pinned, c, retries, extras);
         drop(audio_worker);

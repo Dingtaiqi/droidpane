@@ -192,7 +192,7 @@ impl SharedDevice {
         } else {
             None
         };
-        println!(
+        crate::report!(
             "gpu_pool windows={windows} devices=1 managers={} driver={driver_label} multithread={protected}",
             u8::from(decoder.is_some())
         );
@@ -456,13 +456,13 @@ impl D3D11Renderer {
         if let Some(vp) = self.video.as_ref() {
             unsafe {
                 if let Ok(vc1) = vp.video_context.cast::<ID3D11VideoContext1>() {
-                    println!(
+                    crate::report!(
                         "color_vp api=dxgi input={} output={}",
                         vc1.VideoProcessorGetStreamColorSpace1(&vp.processor, 0).0,
                         vc1.VideoProcessorGetOutputColorSpace1(&vp.processor).0
                     );
                 } else {
-                    println!(
+                    crate::report!(
                         "color_vp api=d3d11 input={} output={}",
                         vp.video_context
                             .VideoProcessorGetStreamColorSpace(&vp.processor, 0)

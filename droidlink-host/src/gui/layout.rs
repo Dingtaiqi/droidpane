@@ -173,6 +173,7 @@ impl Startup {
         })
     }
 
+    #[cfg(test)]
     pub fn shown_at(&mut self, bounds: Bounds) {
         self.shown = Some(bounds);
     }

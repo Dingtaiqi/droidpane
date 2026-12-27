@@ -8,7 +8,8 @@ final class Wire {
         PUSH=9,PULL=10,BLOCK=11,DIGEST=12,SET_CLIP=13,GET_CLIP=14,STAMP=15,DISPLAY=16,FILE_PUT=17,FILE_GET=18,PREFIX=19,PROCEED=20,LIVE_TOUCH=21,
         KEY=22,TEXT=23,COPY=24,CLIP_TEXT=25,REJECTED=26,SCROLL=27,PASTE=28,
         VIDEO_CONFIG=29,CANCEL_TOUCH=30,AUDIO=31,AUDIO_CONFIG=32,PCM=33,
-        BITRATE=34,BITRATE_STATUS=35,SCREEN_POWER=36;
+        BITRATE=34,BITRATE_STATUS=35,SCREEN_POWER=36,
+        PROFILE=37,PROFILE_STATUS=38,ADAPTIVE_AUDIO=39,LAB_AUDIO=40;
     static final int CHUNK=256*1024, MAX=8*1024*1024;
     final DataInputStream in;
     final DataOutputStream out;
@@ -44,8 +45,9 @@ final class Wire {
             case STREAM: valid=n==24;break;
             case FILE_PUT: case FILE_GET: valid=n>=10 && n<=4105;break;
             case PROCEED: case LIVE_TOUCH: case COPY: case CANCEL_TOUCH: valid=n==0;break;
-            case AUDIO: valid=n==0;break;
-            case BITRATE: valid=n==4;break;
+            case AUDIO: case ADAPTIVE_AUDIO: valid=n==0;break;
+            case BITRATE: case LAB_AUDIO: valid=n==4;break;
+            case PROFILE: valid=n==16;break;
             case SCREEN_POWER: valid=n==1;break;
             case KEY: valid=n==8;break;
             case TEXT: case PASTE: valid=n>0 && n<=CHUNK;break;
@@ -61,11 +63,20 @@ final class Wire {
         return new Frame(t,d,s,u,b);
     }
     synchronized void send(int t,int flags,int d,int s,long u,byte[] b,int n) throws IOException {
+        frame(t,flags,d,s,u,b,n);
+        if (t!=BLOCK && t!=STAMP) out.flush();
+    }
+    // Several complete HAL packets may already be waiting. Flush the last
+    // one in this batch immediately, without waiting for the next read.
+    synchronized void pcm(int seq,long us,byte[] b,boolean last) throws IOException {
+        frame(PCM,0,0,seq,us,b,b.length);
+        if(last)out.flush();
+    }
+    private void frame(int t,int flags,int d,int s,long u,byte[] b,int n) throws IOException {
         check(n>=0 && n<=MAX,"oversize payload");
         out.writeInt(0x444c4e4b);out.writeByte(1);out.writeByte(t);out.writeShort(flags);
         out.writeInt(d);out.writeInt(s);out.writeLong(u);out.writeInt(n);
         out.write(b,0,n);
-        if (t!=BLOCK && t!=STAMP) out.flush();
     }
     void empty(int t,int d,int seq) throws IOException {
         send(t,0,d,seq,0,new byte[0],0);

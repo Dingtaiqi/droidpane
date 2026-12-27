@@ -1,5 +1,6 @@
 use crate::{
     adaptation::Adaptation,
+    profile::{self, Profile, Updates},
     recording::Feed,
     telemetry::{Clock, Telemetry},
 };
@@ -283,6 +284,7 @@ impl FrameTimes {
 #[derive(Default, Clone, Copy)]
 pub struct StreamExtras<'a> {
     pub record: Option<&'a Feed>,
+    pub profile: Option<&'a Profile>,
     pub adaptive: bool,
     pub overwrites: Option<&'a dyn Fn() -> u64>,
 }
@@ -322,6 +324,8 @@ pub fn stream_timed(
     let mut reported = start;
     let mut previous = None;
     let mut timeline = Timeline::default();
+    let mut updates = Updates::new(extras.profile, cfg);
+    let mut waiting_config = false;
     let mut adaptation = Adaptation::new(
         extras.adaptive,
         cfg.display,
@@ -332,6 +336,9 @@ pub fn stream_timed(
     Header::new(Kind::Stream, cfg.display, 0).send(io, &cfg.encode()?)?;
     loop {
         crate::control::active()?;
+        if adaptation.idle() && !waiting_config && screens.active.contains_key(&cfg.display) {
+            updates.send(io)?;
+        }
         let marker = Header::receive(io, &mut data)?;
         // A slow consumer may hold the shared mutex when a display is
         // removed. Retry even on PONGs with no new video until it clears.
@@ -374,6 +381,7 @@ pub fn stream_timed(
                     .get(&cfg.display)
                     .ok_or_else(|| anyhow::anyhow!("inactive display configuration"))?;
                 verify_config(&data, cfg.codec, mode)?;
+                waiting_config = false;
                 gop.reset();
                 timeline = Timeline::default();
                 previous = None;
@@ -390,6 +398,18 @@ pub fn stream_timed(
                     90 * mode.rotation,
                     cfg.codec
                 );
+                continue;
+            }
+            Kind::ProfileStatus => {
+                if let Some(c) = updates.status(marker, &data)? {
+                    let mode = screens
+                        .active
+                        .get_mut(&cfg.display)
+                        .ok_or_else(|| anyhow::anyhow!("inactive display profile"))?;
+                    profile::resize(mode, c);
+                    adaptation.reconfigure(c.bps, c.fps, extras.drops(&stats));
+                    waiting_config = true;
+                }
                 continue;
             }
             Kind::BitrateStatus => {
@@ -415,6 +435,10 @@ pub fn stream_timed(
             .active
             .get(&cfg.display)
             .ok_or_else(|| anyhow::anyhow!("video from inactive display"))?;
+        ensure!(
+            !waiting_config,
+            "missing video descriptor after profile change"
+        );
         let encoded = u64::from_be_bytes(data.as_slice().try_into()?);
         let h = Header::receive(io, &mut data)?;
         let received = stats.metrics.clock.now();
@@ -433,7 +457,9 @@ pub fn stream_timed(
                 feed.video(mode, timing.media_us, &gop, &mut previous);
             }
             published = sink(h, mode, Some(&gop), timing, stats.bytes + data.len() as u64)?;
-            adaptation.frame(io, stats.metrics.clock.now().saturating_sub(received))?;
+            if !updates.pending() {
+                adaptation.frame(io, stats.metrics.clock.now().saturating_sub(received))?;
+            }
             if published {
                 invalidation = None;
                 stats.published += 1;
@@ -649,6 +675,98 @@ mod recovery_tests {
             stats.frames, stats.published, stats.waiting, stats.dropped, valid, attempts
         );
         Ok((stats, valid, attempts))
+    }
+    #[test]
+    fn profile_change_keeps_transport_and_requires_verified_new_descriptor() -> Result<()> {
+        for valid in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mut io = TcpStream::connect(listener.local_addr()?)?;
+            let worker = std::thread::spawn(move || -> Result<()> {
+                let mut peer = listener.accept()?.0;
+                peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut buf = vec![];
+                for seq in 1..=5 {
+                    Header::receive(&mut peer, &mut buf)?.expect(Kind::Ping, 0, seq)?;
+                    let mut pong = Header::new(Kind::Pong, 0, seq);
+                    pong.pts_us = 2_000_000;
+                    pong.send(&mut peer, &[])?;
+                }
+                Header::receive(&mut peer, &mut buf)?.expect(Kind::Stream, 17, 0)?;
+                let fields =
+                    |v: [u32; 6]| v.into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+                Header::new(Kind::Display, 17, 0)
+                    .send(&mut peer, &fields([1, 1280, 720, 0, 1280, 720]))?;
+                Header::receive(&mut peer, &mut buf)?.expect(Kind::Profile, 17, 1)?;
+                assert_eq!(
+                    buf,
+                    [640u32, 360, 30, 2_000_000]
+                        .into_iter()
+                        .flat_map(u32::to_be_bytes)
+                        .collect::<Vec<_>>()
+                );
+                let mut ack = Header::new(Kind::ProfileStatus, 17, 1);
+                ack.pts_us = 2_000_100;
+                ack.send(&mut peer, &buf)?;
+                if valid {
+                    Header::new(Kind::VideoConfig, 17, 0)
+                        .send(&mut peer, &fields([0, 1280, 720, 0, 640, 360]))?;
+                }
+                let mut stamp = Header::new(Kind::Stamp, 17, 0);
+                stamp.pts_us = 2_000_200;
+                stamp.send(&mut peer, &stamp.pts_us.to_be_bytes())?;
+                if valid {
+                    let mut h = Header::new(Kind::Video, 17, 0);
+                    h.pts_us = 2_000_150;
+                    h.send(
+                        &mut peer,
+                        &[0, 0, 1, 0x67, 9, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 9],
+                    )?;
+                    Header::new(Kind::End, 17, 1).send(&mut peer, &[])?;
+                }
+                Ok(())
+            });
+            let p = Profile::default();
+            p.request(1);
+            let c = Config {
+                display: 17,
+                width: 1280,
+                height: 720,
+                bps: 6_000_000,
+                ..Default::default()
+            };
+            let result = stream_timed(
+                &mut io,
+                c,
+                0,
+                0,
+                StreamExtras {
+                    profile: Some(&p),
+                    adaptive: true,
+                    ..Default::default()
+                },
+                |_, mode, gop, _, _| {
+                    if gop.is_some() {
+                        assert_eq!((mode.width, mode.height), (640, 360));
+                        assert_eq!((mode.native_width, mode.native_height), (1280, 720));
+                    }
+                    Ok(true)
+                },
+            );
+            worker.join().unwrap()?;
+            if valid {
+                assert_eq!(result?.published, 1);
+                assert_eq!(p.current(), 1);
+            } else {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("missing video descriptor")
+                );
+            }
+        }
+        Ok(())
     }
     #[test]
     fn relative_stream_retains_pcm_track_and_does_not_invent_hud_samples() -> Result<()> {

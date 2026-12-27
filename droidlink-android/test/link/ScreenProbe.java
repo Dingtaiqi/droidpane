@@ -61,6 +61,10 @@ public class ScreenProbe {
         check(reader.snapshot().keySet().equals(Set.of(33)),"mirror or missing display leaked");
         check(reader.source(33).codecBars(),"valid lab name rejected");
         reader.requireCodecLab(33,expected);
+        check(reader.findCodecLab(expected)==33,"private lab name lookup");
+        try {reader.findCodecLab(Screens.codecName("dl-00000000000000000000000000000000"));
+             throw new AssertionError("accepted unknown lab name");}
+        catch(IOException rejected){}
         Screens.pinLab(reader.source(33),expected);
         for(Screens.Mode other:new Screens.Mode[]{null,new Screens.Mode(720,1280,0,"reused","other"),
                 new Screens.Mode(720,1280,0,"reused",Screens.codecName("dl-00000000000000000000000000000000"))}){

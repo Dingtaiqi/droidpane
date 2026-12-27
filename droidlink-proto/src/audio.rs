@@ -12,6 +12,37 @@ pub const PACKET_FRAMES: u32 = 480;
 pub const PACKET_BYTES: usize = (PACKET_FRAMES * CHANNELS * BITS / 8) as usize;
 pub const PACKET_US: u64 = PACKET_FRAMES as u64 * 1_000_000 / RATE as u64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    Legacy,
+    #[default]
+    Adaptive,
+}
+impl std::str::FromStr for Mode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "legacy" => Ok(Self::Legacy),
+            "adaptive" => Ok(Self::Adaptive),
+            _ => anyhow::bail!("choose --audio-mode legacy or adaptive"),
+        }
+    }
+}
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Request {
+    pub mode: Mode,
+    pub lab: bool,
+}
+
 /// Finish clock synchronization on the same socket before calling this.
 #[derive(Debug)]
 pub struct Stream {
@@ -21,7 +52,25 @@ pub struct Stream {
 
 impl Stream {
     pub fn start(io: &mut (impl Read + Write)) -> Result<Self> {
-        Header::new(Kind::Audio, 0, 0).send(io, &[])?;
+        Self::start_with(
+            io,
+            Request {
+                mode: Mode::Legacy,
+                lab: false,
+            },
+        )
+    }
+    pub fn start_with(io: &mut (impl Read + Write), request: Request) -> Result<Self> {
+        if request.lab {
+            let flag = u32::from(request.mode == Mode::Adaptive);
+            Header::new(Kind::LabAudio, 0, 0).send(io, &flag.to_be_bytes())?;
+        } else {
+            let kind = match request.mode {
+                Mode::Legacy => Kind::Audio,
+                Mode::Adaptive => Kind::AdaptiveAudio,
+            };
+            Header::new(kind, 0, 0).send(io, &[])?;
+        }
         io.flush()?;
         let mut descriptor = vec![];
         let h = Header::receive(io, &mut descriptor)?;
@@ -87,6 +136,26 @@ mod tests {
                 .collect::<Vec<_>>(),
         )?;
         Ok(s)
+    }
+    #[test]
+    fn lab_audio_is_explicit_and_cannot_fall_back_to_the_global_mix() -> Result<()> {
+        for mode in [Mode::Legacy, Mode::Adaptive] {
+            let mut socket = feed([RATE, CHANNELS, BITS, PACKET_FRAMES])?;
+            Stream::start_with(&mut socket, Request { mode, lab: true })?;
+            let mut payload = vec![];
+            let h = Header::receive(&mut &socket.sent[..], &mut payload)?;
+            h.expect(Kind::LabAudio, 0, 0)?;
+            assert_eq!(payload, u32::from(mode == Mode::Adaptive).to_be_bytes());
+            let mut regular = feed([RATE, CHANNELS, BITS, PACKET_FRAMES])?;
+            Stream::start_with(&mut regular, Request { mode, lab: false })?;
+            assert_eq!(
+                regular.sent[5],
+                if mode == Mode::Adaptive { 39 } else { 31 }
+            );
+            assert_eq!(mode.label().parse::<Mode>()?, mode);
+        }
+        assert!("auto".parse::<Mode>().is_err());
+        Ok(())
     }
     #[test]
     fn fixed_format_and_monotonic_pts() -> Result<()> {
