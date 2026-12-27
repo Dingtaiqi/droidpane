@@ -81,6 +81,8 @@ mod win {
         live_seconds: Option<u32>,
         ui_test: bool,
         lab_bars: bool,
+        lab_controls: bool,
+        lab_drop: Option<PathBuf>,
         mode: Mode,
     }
 
@@ -102,6 +104,8 @@ mod win {
                 live_seconds: None,
                 ui_test: false,
                 lab_bars: false,
+                lab_controls: false,
+                lab_drop: None,
                 mode: Mode::Live,
             }
         }
@@ -124,6 +128,8 @@ mod win {
   --bench-frames N       Set benchmark size (1..10000)
   --no-dxgi-zero-copy    Use system memory NV12 decoder output
   --lab-bars             Check the named private display-lab fixture only
+  --lab-controls         Exercise directional keys and wheel on the codec lab
+  --lab-drop PATH        Send one explicit test file to Download via WM_DROPFILES
   --hidden               Do not show or activate the window\n  --ui-self-test         Hidden D3D/Win32 rotation, hotkey and memory PNG check
   --live-seconds N       Stop a live session after 1..600 seconds
 
@@ -186,6 +192,13 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "--vsync" => o.vsync = true,
                     "--no-dxgi-zero-copy" => o.zero_copy = false,
                     "--hidden" => o.hidden = true,
+                    "--lab-controls" => o.lab_controls = true,
+                    "--lab-drop" => {
+                        i += 1;
+                        o.lab_drop = Some(PathBuf::from(
+                            args.get(i).context("missing drop test file")?,
+                        ));
+                    }
                     "--lab-bars" => o.lab_bars = true,
                     "--ui-self-test" => {
                         o.ui_test = true;
@@ -256,6 +269,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         && o.hidden
                         && matches!(o.mode, Mode::Live)),
                 "color lab requires a timed hidden non-default display"
+            );
+            ensure!(
+                o.lab_bars || (!o.lab_controls && o.lab_drop.is_none()),
+                "lab actions require --lab-bars"
             );
             Ok(Some(o))
         }
@@ -604,6 +621,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         session.io.set_read_timeout(None)?;
                         session.io.set_write_timeout(None)?;
                         let begin = Instant::now();
+                        let mut watermark=None;
                         data::push(
                             &mut session.io,
                             path.to_str().context("non-Unicode file name")?,
@@ -614,6 +632,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                                 let pct = 100.0 * (p.done as f64) / (p.total.max(1) as f64);
                                 let rate =
                                     p.done as f64 / 1e6 / begin.elapsed().as_secs_f64().max(1e-3);
+                                if watermark!=Some((pct/25.0) as u32){
+                                    eprintln!("drop_progress done={} total={} pct={pct:.1} MBps={rate:.3}",p.done,p.total);
+                                    watermark=Some((pct/25.0) as u32);
+                                }
                                 put(Some(format!(
                                     "{}  {:.1}%  {:.2} MB/s",
                                     path.file_name().unwrap_or_default().to_string_lossy(),
@@ -750,6 +772,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             let devices = pinned.as_ref().context("lab device")?.displays()?;
             ensure!(
                 devices.lines().any(|line| line.contains("DroidPaneLab-dl-")
+                    && line.contains("-codec")
                     && line.contains(&format!("displayId {},", opts.display))),
                 "expected a private DroidPane lab display"
             );
@@ -817,6 +840,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut label = "connecting";
         let mut active = None;
         let mut generations = 0u32;
+        let mut controls_sent = false;
+        let mut drop_sent = false;
         let mut probes = 0u32;
         let mut bad_colors = 0u32;
         let mut sample_at = None;
@@ -919,6 +944,16 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 None => {}
             }
             if active.is_some() {
+                if opts.lab_bars && probes > 0 {
+                    if opts.lab_controls && !controls_sent {
+                        controls_sent = window::exercise_input(hwnd)?;
+                    }
+                    if !drop_sent && let Some(path) = &opts.lab_drop {
+                        native::lab_drop(hwnd, path)?;
+                        println!("lab_win32 WM_DROPFILES=1 unicode=true");
+                        drop_sent = true;
+                    }
+                }
                 save_request(&renderer);
             } else if window::take_capture() {
                 window::status("Waiting for the next frame");

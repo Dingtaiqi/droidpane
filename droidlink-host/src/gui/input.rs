@@ -45,6 +45,9 @@ struct Pending {
 pub struct InputQueue(Arc<(Mutex<Pending>, Condvar)>);
 
 impl InputQueue {
+    pub fn connected(&self) -> bool {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).connected
+    }
     pub fn connection(&self, ready: bool) {
         let mut q = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         q.actions.clear();

@@ -601,3 +601,45 @@ pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
     );
     Ok(())
 }
+
+/// Only for the named lab stream. Never post to another process or use
+/// desktop-global input. Android terminates these events in the lab View.
+pub fn exercise_input(hwnd: HWND) -> Result<bool> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    if !state(|s| s.input.as_ref().is_some_and(InputQueue::connected) && s.view.is_some()) {
+        return Ok(false);
+    }
+    let (w, h) = client(hwnd)?;
+    let mut centre = POINT {
+        x: (w / 2) as i32,
+        y: (h / 2) as i32,
+    };
+    unsafe {
+        ensure!(!IsWindowVisible(hwnd).as_bool(), "expected a hidden lab");
+        if [VK_SHIFT, VK_CONTROL, VK_MENU]
+            .iter()
+            .any(|v| GetKeyState(i32::from(v.0)) < 0)
+        {
+            return Ok(false);
+        }
+        ensure!(
+            ClientToScreen(hwnd, &mut centre).as_bool(),
+            "lab coordinate transformation"
+        );
+        let pos = LPARAM(((centre.y as u16 as usize) << 16 | centre.x as u16 as usize) as isize);
+        for vk in [0x25, 0x27] {
+            SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(vk)), Some(LPARAM(1)));
+            SendMessageW(hwnd, WM_KEYUP, Some(WPARAM(vk)), Some(LPARAM(1)));
+        }
+        for notch in [120i16, -120i16] {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(WPARAM((notch as u16 as usize) << 16)),
+                Some(pos),
+            );
+        }
+    }
+    println!("lab_win32 WM_KEYDOWN=2 WM_KEYUP=2 WM_MOUSEWHEEL=2 hidden=true");
+    Ok(true)
+}

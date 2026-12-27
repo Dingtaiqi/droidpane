@@ -170,3 +170,35 @@ pub fn upload_name(path: &Path) -> Result<String> {
     );
     Ok(format!("/sdcard/Download/{filename}"))
 }
+
+/// Construct an in-process Unicode HDROP for the hidden acceptance window.
+/// DragFinish in the actual WM_DROPFILES handler releases this allocation.
+pub fn lab_drop(hwnd: HWND, path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::WPARAM,
+        UI::WindowsAndMessaging::{SendMessageW, WM_DROPFILES},
+    };
+    ensure!(
+        path.is_absolute() && path.is_file() && !path.is_symlink(),
+        "bad lab file"
+    );
+    let text: Vec<_> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    ensure!(text.len() <= 32769, "lab file name too long");
+    let header = [20u32, 0, 0, 0, 1]; // DROPFILES offset, POINT, non-client bit, Unicode bit.
+    let mem = Owned(unsafe { GlobalAlloc(GMEM_MOVEABLE, 20 + 2 * text.len()) });
+    ensure!(!mem.0.is_null(), "drop allocation");
+    {
+        let lock = Lock::new(mem.0)?;
+        unsafe {
+            ptr::copy_nonoverlapping(header.as_ptr().cast::<u8>(), lock.1.cast::<u8>(), 20);
+            ptr::copy_nonoverlapping(text.as_ptr(), lock.1.add(10), text.len());
+        }
+    }
+    let h = mem.0 as usize;
+    std::mem::forget(mem);
+    unsafe {
+        SendMessageW(hwnd, WM_DROPFILES, Some(WPARAM(h)), None);
+    }
+    Ok(())
+}
