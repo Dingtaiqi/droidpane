@@ -8,6 +8,7 @@ use super::decoder::{
 };
 use super::layout::Viewport;
 use anyhow::{Context, Result, ensure};
+pub use capture::Screenshots;
 use capture::{Snapshot, Source};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;

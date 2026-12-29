@@ -3,6 +3,8 @@ mod adaptation;
 mod adb;
 mod audio_link;
 mod bridge;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod clipboard;
 mod control;
 mod data;
 mod gui;
@@ -12,6 +14,7 @@ mod ipc;
 mod mapping;
 mod mp4;
 mod offline;
+mod panel;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod profile;
 mod recording;
@@ -43,10 +46,13 @@ Agent (temporary shell JAR, no root)
   push LOCAL REMOTE | pull REMOTE LOCAL    new files only
      [--resume] [--progress] [--cancel-after BYTES]   Ctrl+C cancels
   clip-set TEXT | clip-get
+  clipboard-check                   temporary marker pair with guarded restoration
+  panel-check manual|disconnect|silent|interrupt    explicit display 0 test
+  screenshot NAME.png [GUI options]  one native Windows screenshot
   stream [options]                   continuous until Ctrl+C
   stream-bench [--seconds N] [options]   1..600 seconds, default 5
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
-              [--codec h264|hevc] [--retries N] [--no-abr]
+              [--codec h264|hevc] [--retries N] [--no-abr] [--turn-screen-off]
               [--record FILE.mp4 | --record-dir DIR] [--record-format mp4|fmp4] [--audio]
               [--audio-mode legacy|adaptive]
   ipc                               local Python client endpoint
@@ -132,6 +138,7 @@ impl Options {
         let mut audio = false;
         let mut audio_mode = None;
         let mut adaptive = self.jar.is_none();
+        let mut blank = false;
         let mut pairs = Vec::new();
         let mut options = params;
         while !options.is_empty() {
@@ -144,6 +151,14 @@ impl Options {
                 }
                 ["--audio", rest @ ..] => {
                     audio = true;
+                    options = rest;
+                }
+                ["--turn-screen-off", rest @ ..] => {
+                    ensure!(
+                        self.display == 0 && self.jar.is_none(),
+                        "screen-off requires display 0 and the embedded agent"
+                    );
+                    blank = true;
                     options = rest;
                 }
                 ["--no-abr", rest @ ..] => {
@@ -229,7 +244,7 @@ impl Options {
             overwrites: None,
             profile: None,
         };
-        let result = self.run_stream(&pinned, c, retries, extras);
+        let result = self.run_stream(&pinned, c, retries, extras, blank);
         drop(audio_worker);
         if let Some(output) = recording {
             output.finish()?;
@@ -246,11 +261,22 @@ impl Options {
         c: video::Config,
         retries: u8,
         extras: video::StreamExtras<'_>,
+        blank: bool,
     ) -> Result<String> {
         for attempt in 0..=retries {
             control::active()?;
-            let result = Session::open(pinned, self.jar.as_deref())
-                .and_then(|mut s| video::real(&mut s.io, c, s.rtt_us, attempt, extras));
+            let mut lease = None;
+            let result = Session::open(pinned, self.jar.as_deref()).and_then(|mut s| {
+                video::real(&mut s.io, c, s.rtt_us, attempt, extras, || {
+                    if blank && attempt == 0 {
+                        match panel::Lease::begin(pinned.clone()) {
+                            Ok(active) => lease = Some(active),
+                            Err(e) => eprintln!("panel worker unavailable: {e:#}; video continues"),
+                        }
+                    }
+                })
+            });
+            drop(lease);
             match result {
                 Err(e) if attempt < retries && !control::cancelled() => {
                     let delay = control::backoff(attempt);
@@ -351,6 +377,36 @@ impl Options {
         }
         unreachable!()
     }
+    fn viewer(&self, params: &[&str], screenshot: Option<&str>) -> Result<String> {
+        let mut owned = Vec::new();
+        if let Some(serial) = &self.adb.serial {
+            ensure!(!params.contains(&"--serial"), "duplicate device selection");
+            owned.extend(["--serial".into(), serial.clone()]);
+        }
+        if self.display != 0 {
+            ensure!(
+                !params
+                    .iter()
+                    .any(|&p| matches!(p, "--display" | "--displays")),
+                "duplicate display selection"
+            );
+            owned.extend(["--display".into(), self.display.to_string()]);
+        }
+        if let Some(jar) = &self.jar {
+            ensure!(!params.contains(&"--jar"), "duplicate agent path");
+            owned.extend(["--jar".into(), jar.clone()]);
+        }
+        if let Some(path) = screenshot {
+            ensure!(
+                !path.is_empty() && !params.contains(&"--screenshot"),
+                "choose one PNG"
+            );
+            owned.extend(["--hidden".into(), "--screenshot".into(), path.to_owned()]);
+        }
+        owned.extend(params.iter().map(|s| (*s).to_owned()));
+        gui::run_gui(&owned)?;
+        Ok(String::new())
+    }
     fn execute(&self, args: &[&str]) -> Result<String> {
         match args {
             [] | ["--help"] | ["help"] => Ok(USAGE.to_string()),
@@ -370,10 +426,14 @@ impl Options {
             ["display-lab", n, "--codec-bars", size] => {
                 session::display_lab(&self.adb, n.parse()?, true, Some(size))
             }
-            ["gui", params @ ..] => {
-                let owned: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
-                gui::run_gui(&owned)?;
-                Ok(String::new())
+            ["gui", params @ ..] => self.viewer(params, None),
+            ["screenshot", path, params @ ..] => self.viewer(params, Some(path)),
+            ["panel-check", how] => {
+                ensure!(
+                    self.display == 0 && self.jar.is_none(),
+                    "panel check requires the embedded agent and display 0"
+                );
+                panel::check(&self.adb, how)
             }
             ["displays"] => self.adb.displays(),
             ["doctor"] => self.adb.pinned()?.doctor(),
@@ -416,6 +476,13 @@ impl Options {
                 self.gesture(touch::multi_touch(&tracks, ms.parse()?)?)
             }
             ["push" | "pull", ..] => self.transfer(args, |_| Ok(())),
+            ["clipboard-check"] => {
+                ensure!(
+                    self.jar.is_none() && self.display == 0,
+                    "clipboard check requires the built-in agent and default display"
+                );
+                clipboard::trial(&self.adb)
+            }
             ["clip-set", text] => data::set_clip(&mut self.session()?.io, text),
             ["clip-get"] => data::get_clip(&mut self.session()?.io),
             ["stream-bench", params @ ..] => self.stream(params, false),

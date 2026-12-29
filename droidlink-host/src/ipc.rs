@@ -40,6 +40,9 @@ fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
         Some(
             "gui"
                 | "display-lab"
+                | "clipboard-check"
+                | "panel-check"
+                | "screenshot"
                 | "hold-test-map"
                 | "ipc"
                 | "frame-info"

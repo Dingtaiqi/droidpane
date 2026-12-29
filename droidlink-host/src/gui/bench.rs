@@ -340,6 +340,7 @@ pub fn run(
     frames: u32,
     vsync: bool,
     enabled: bool,
+    screenshot: Option<&std::path::Path>,
     mut pump: impl FnMut() -> (bool, Option<(u32, u32)>),
 ) -> Result<()> {
     ensure!(
@@ -457,6 +458,10 @@ pub fn run(
         stats.color_ok,
         "decoded color probe failed, see color_probe"
     );
+    // Isolate capture from every timed video frame.
+    if let Some(path) = screenshot {
+        super::renderer::Screenshots::verify(&renderer, path)?;
+    }
     Ok(())
 }
 

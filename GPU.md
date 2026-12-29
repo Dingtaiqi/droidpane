@@ -1,4 +1,4 @@
-# DroidPane 0.4.1 Windows 解码、呈现与色彩验证
+# DroidPane 0.5.0 Windows 解码、呈现与色彩验证
 
 ## 路径判定
 

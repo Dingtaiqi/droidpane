@@ -21,6 +21,8 @@ unsafe extern "system" {
     fn SetClipboardData(fmt: u32, h: Handle) -> Handle;
     fn EmptyClipboard() -> i32;
     fn GetClipboardSequenceNumber() -> u32;
+    fn AddClipboardFormatListener(hwnd: Handle) -> i32;
+    fn RemoveClipboardFormatListener(hwnd: Handle) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -40,11 +42,39 @@ pub fn clipboard_version() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+pub struct Listener(HWND);
+impl Listener {
+    pub fn register(hwnd: HWND) -> Result<Self> {
+        ensure!(
+            unsafe { AddClipboardFormatListener(hwnd.0) } != 0,
+            "clipboard listener unavailable"
+        );
+        Ok(Self(hwnd))
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Removed on the owning thread before DestroyWindow.
+        unsafe {
+            RemoveClipboardFormatListener(self.0.0);
+        }
+    }
+}
+
 struct Clipboard;
 impl Clipboard {
     fn open(hwnd: HWND) -> Result<Self> {
-        ensure!(unsafe { OpenClipboard(hwnd.0) } != 0, "clipboard busy");
-        Ok(Self)
+        // The listener can fire just before the previous owner closes.
+        // Wait only on the clipboard worker, with bounded contention retries.
+        for delay in [0, 2, 4, 8, 16, 32] {
+            if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay))
+            }
+            if unsafe { OpenClipboard(hwnd.0) } != 0 {
+                return Ok(Self);
+            }
+        }
+        anyhow::bail!("clipboard busy")
     }
 }
 impl Drop for Clipboard {
@@ -98,7 +128,12 @@ pub fn read_clipboard(hwnd: HWND) -> Result<String> {
     );
     Ok(s)
 }
-pub fn write_clipboard(hwnd: HWND, version: u32, s: &str) -> Result<()> {
+pub fn write_clipboard(
+    hwnd: HWND,
+    version: u32,
+    s: &str,
+    active: impl FnOnce() -> bool,
+) -> Result<u32> {
     ensure!(
         !s.is_empty() && s.len() <= MAX_CLIP as usize && !s.contains('\0'),
         "invalid copied text"
@@ -115,7 +150,7 @@ pub fn write_clipboard(hwnd: HWND, version: u32, s: &str) -> Result<()> {
     }
     let _guard = Clipboard::open(hwnd)?;
     ensure!(
-        version == clipboard_version(),
+        active() && version == clipboard_version(),
         "clipboard changed during Android copy"
     );
     ensure!(unsafe { EmptyClipboard() } != 0, "cannot clear clipboard");
@@ -124,7 +159,8 @@ pub fn write_clipboard(hwnd: HWND, version: u32, s: &str) -> Result<()> {
         "clipboard rejected data"
     );
     std::mem::forget(mem); // After success the system owns the HGLOBAL.
-    Ok(())
+    // Observe this write while no other owner can change the contents.
+    Ok(clipboard_version())
 }
 
 pub fn allow_files(hwnd: HWND) {

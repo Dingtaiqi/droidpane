@@ -496,7 +496,9 @@ pub fn real(
     rtt: u128,
     reconnects: u8,
     extras: StreamExtras<'_>,
+    on_first: impl FnOnce(),
 ) -> Result<String> {
+    let mut on_first = Some(on_first);
     #[cfg(windows)]
     let mut publisher = crate::mapping::Publisher::new(cfg.display, cfg.codec)?;
     #[cfg(windows)]
@@ -506,9 +508,16 @@ pub fn real(
     }
     let stats = stream_timed(io, cfg, rtt, reconnects, extras, |_h, _mode, _gop, _, _| {
         #[cfg(windows)]
-        return publisher.publish(_h, _mode, _gop);
+        let published = publisher.publish(_h, _mode, _gop)?;
         #[cfg(not(windows))]
-        Ok(true)
+        let published = true;
+        if published
+            && _gop.is_some()
+            && let Some(ready) = on_first.take()
+        {
+            ready();
+        }
+        Ok(published)
     })?;
     Ok(stats.summary("hardware-stream", cfg.display, rtt))
 }

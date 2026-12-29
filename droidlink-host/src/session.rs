@@ -20,30 +20,17 @@ pub fn unique() -> Result<String> {
     Ok(format!("dl-{:032x}", u128::from_be_bytes(random()?)))
 }
 
-// Some developer devices expose a UID 0 adbd. Private fixtures must still
-// create their files and start their processes as the ordinary shell user.
-// This is a one-process privilege drop, never an adbd or system mode change.
-fn lab_drop(adb: &Adb) -> Result<bool> {
-    let uid = adb.text(&["shell", "/system/bin/id", "-u"])?;
-    let drop = match uid.as_str() {
-        "2000" => false,
-        "0" => true,
-        _ => anyhow::bail!("unexpected lab transport UID"),
-    };
-    if drop {
-        for field in ["-u", "-g", "-G"] {
-            ensure!(
-                adb.text(&["shell", "/system/bin/su", "2000", "/system/bin/id", field])? == "2000",
-                "cannot isolate the shell identity"
-            );
-        }
-    }
-    eprintln!("lab_identity uid=2000 drop={drop}");
-    Ok(drop)
+// Refuse nonstandard ADB identities before launching any private lab.
+fn require_shell(adb: &Adb) -> Result<()> {
+    ensure!(
+        adb.text(&["shell", "/system/bin/id", "-u"])? == "2000",
+        "a standard shell (UID 2000) is required for private displays"
+    );
+    eprintln!("lab_identity uid=2000 drop=false");
+    Ok(())
 }
 
 struct Deployment {
-    drop_uid: bool,
     adb: Adb,
     jar: String,
     socket: String,
@@ -80,18 +67,7 @@ impl Drop for Deployment {
             }
         }
         for _ in 0..2 {
-            let command: &[&str] = if self.drop_uid {
-                &[
-                    "shell",
-                    "/system/bin/su",
-                    "2000",
-                    "/system/bin/rm",
-                    "-f",
-                    &self.jar,
-                ]
-            } else {
-                &["shell", "rm", "-f", &self.jar]
-            };
+            let command: &[&str] = &["shell", "rm", "-f", &self.jar];
             if self.adb.run(command, vec![], 3).is_ok() {
                 return;
             }
@@ -101,42 +77,16 @@ impl Drop for Deployment {
 }
 impl Deployment {
     fn create(adb: Adb, external_jar: Option<&str>) -> Result<Self> {
-        Self::create_as(adb, external_jar, false)
-    }
-    fn create_as(adb: Adb, external_jar: Option<&str>, drop_uid: bool) -> Result<Self> {
-        ensure!(
-            !drop_uid || external_jar.is_none(),
-            "isolated lab requires the embedded agent"
-        );
         control::active()?;
         let socket = unique()?;
         ensure!(adb.serial.is_some(), "deployment requires a pinned device");
         let d = Self {
-            drop_uid,
             adb,
             jar: format!("/data/local/tmp/{socket}.jar"),
             socket,
             agent: None,
             forward: None,
         };
-        if drop_uid {
-            // Only a generated lowercase hex token and a compile-time byte
-            // count are interpolated. No caller-supplied path crosses a shell.
-            let path = &d.jar;
-            let mut io = d.adb.service(&format!(
-                "exec:/system/bin/su 2000 /system/bin/sh -c 'test $(id -u) = 2000 && \
-                 umask 077 && set -C && head -c {} > {path} && chmod 400 {path} && wc -c < {path}'",
-                JAR.len()
-            ))?;
-            io.write_all(JAR)?;
-            let mut reply = String::new();
-            io.take(512).read_to_string(&mut reply)?;
-            ensure!(
-                reply.trim() == JAR.len().to_string(),
-                "private shell deployment failed"
-            );
-            return Ok(d);
-        }
         if let Some(local) = external_jar {
             d.adb.run(&["push", local, &d.jar], vec![], 60)?;
         } else {
@@ -146,12 +96,7 @@ impl Deployment {
         Ok(d)
     }
     fn app_process(&self) -> String {
-        let prefix = if self.drop_uid {
-            "/system/bin/su 2000 /system/bin/env "
-        } else {
-            ""
-        };
-        format!("exec:{prefix}CLASSPATH={} app_process /", self.jar)
+        format!("exec:CLASSPATH={} app_process /", self.jar)
     }
     fn launch(mut self, lab: Option<&str>) -> Result<Session> {
         control::active()?;
@@ -334,7 +279,6 @@ fn lab_socket(displays: &str, id: u32) -> Result<String> {
 
 #[derive(Clone)]
 pub struct DisplayLink {
-    drop_uid: bool,
     pub adb: Adb,
     jar: Option<String>,
     lab: Option<String>,
@@ -342,30 +286,23 @@ pub struct DisplayLink {
 impl DisplayLink {
     pub fn generic(adb: Adb, jar: Option<String>) -> Self {
         Self {
-            drop_uid: false,
             adb,
             jar,
             lab: None,
         }
+    }
+    pub(crate) fn clipboard_enabled(&self) -> bool {
+        !self.is_lab() && self.jar.is_none()
     }
     pub fn is_lab(&self) -> bool {
         self.lab.is_some()
     }
     #[cfg(windows)]
     pub fn new(adb: Adb, jar: Option<String>, display: u32, is_lab: bool) -> Result<Self> {
-        let drop_uid = is_lab && lab_drop(&adb)?;
         let lab = if is_lab {
-            let metadata = if drop_uid {
-                adb.text(&[
-                    "shell",
-                    "/system/bin/su",
-                    "2000",
-                    "/system/bin/dumpsys",
-                    "display",
-                ])?
-            } else {
-                adb.displays()?
-            };
+            require_shell(&adb)?;
+            ensure!(jar.is_none(), "private displays require the embedded agent");
+            let metadata = adb.displays()?;
             let rows = metadata
                 .lines()
                 .map(str::trim)
@@ -383,16 +320,10 @@ impl DisplayLink {
         } else {
             None
         };
-        Ok(Self {
-            adb,
-            jar,
-            lab,
-            drop_uid,
-        })
+        Ok(Self { adb, jar, lab })
     }
     pub fn open(&self) -> Result<Session> {
-        Deployment::create_as(self.adb.pinned()?, self.jar.as_deref(), self.drop_uid)?
-            .launch(self.lab.as_deref())
+        Deployment::create(self.adb.pinned()?, self.jar.as_deref())?.launch(self.lab.as_deref())
     }
 }
 
@@ -453,8 +384,8 @@ pub fn display_lab(
         _ => anyhow::bail!("expected a fixed 720p or 1080p private display"),
     };
     let selected = adb.pinned()?;
-    let drop_uid = lab_drop(&selected)?;
-    let d = Deployment::create_as(selected, None, drop_uid)?;
+    require_shell(&selected)?;
+    let d = Deployment::create(selected, None)?;
     let suffix = if codec_bars { "-codec" } else { "" };
     let mut proc = d.adb.service(&format!(
         "{} link.DisplayLab {} {}{arg}",

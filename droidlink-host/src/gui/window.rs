@@ -1,6 +1,7 @@
 //! Win32 messages are handled on the owner thread. Never keep a RefCell
 //! borrow across a call that may synchronously send another window message.
 use super::{
+    clipboard::{Client, Intent},
     input::{Action, Characters, Coord, InputQueue, Phase, key_code},
     layout::{Bounds, Viewport},
     native,
@@ -54,6 +55,7 @@ struct State {
     release: bool,
     saved: Option<(i32, WINDOWPLACEMENT, Option<Bounds>)>,
     input: Option<InputQueue>,
+    clipboard: Option<Client>,
     upload: Option<SyncSender<Vec<PathBuf>>>,
     view: Option<(Viewport, u32, u32)>,
     drag: Option<Drag>,
@@ -80,12 +82,43 @@ thread_local! {
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with_borrow_mut(f)
 }
-pub fn connect(input: InputQueue, upload: SyncSender<Vec<PathBuf>>) {
+pub fn connect(input: InputQueue, upload: SyncSender<Vec<PathBuf>>, clipboard: Option<Client>) {
     state(|st| {
         st.input = Some(input);
+        st.clipboard = clipboard;
         st.upload = Some(upload);
     });
 }
+pub fn clipboard_status() -> &'static str {
+    state(|s| s.clipboard.as_ref().map_or("off", Client::status))
+}
+
+pub fn power_off() -> bool {
+    state(|s| {
+        s.input
+            .as_ref()
+            .is_some_and(|q| q.enqueue(Action::Request(Command::ScreenPower { on: false })))
+    })
+}
+
+fn submit_clipboard(epoch: u64, version: u32, intent: Intent) {
+    if !state(|s| {
+        s.clipboard
+            .as_ref()
+            .is_some_and(|c| c.submit(epoch, version, intent))
+    }) {
+        status("Clipboard is busy or unavailable");
+    }
+}
+
+pub fn copied(hwnd: HWND, epoch: u64, version: u32, text: String) {
+    if unsafe { GetForegroundWindow() } == hwnd
+        && state(|s| s.view.is_some() && s.input.as_ref().is_some_and(|q| q.current(epoch)))
+    {
+        submit_clipboard(epoch, version, Intent::Selected(text));
+    }
+}
+
 pub fn status(text: impl Into<String>) {
     state(|st| st.status = Some((text.into(), Instant::now())));
 }
@@ -158,7 +191,14 @@ fn key(code: u32, meta: u32) {
 }
 
 pub fn viewport(v: Viewport, w: u32, h: u32) {
-    state(|st| st.view = Some((v, w, h)));
+    state(|st| {
+        if st.view.is_none()
+            && let Some(client) = &mut st.clipboard
+        {
+            client.focus(st.owner == Some(unsafe { GetForegroundWindow() }));
+        }
+        st.view = Some((v, w, h));
+    });
 }
 fn position(x: i32, y: i32) -> Option<Coord> {
     let (v, w, h) = state(|st| st.view)?;
@@ -188,6 +228,9 @@ fn cancel_drag() {
 pub fn invalidate() {
     let captured = state(|st| {
         st.view = None;
+        if let Some(client) = &mut st.clipboard {
+            client.focus(false);
+        }
         st.text = Characters::default();
         if let Some(q) = &st.input {
             q.invalidate();
@@ -199,10 +242,6 @@ pub fn invalidate() {
             let _ = ReleaseCapture();
         }
     }
-}
-pub fn current_copy(hwnd: HWND, epoch: u64) -> bool {
-    (unsafe { GetForegroundWindow() } == hwnd)
-        && state(|s| s.view.is_some() && s.input.as_ref().is_some_and(|q| q.current(epoch)))
 }
 fn pointer(hwnd: HWND, msg: u32, lp: LPARAM) {
     let (x, y) = coords(lp);
@@ -293,7 +332,7 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
             | 0x42
             | 0x53
             | 0x49
-            | 0x4f
+            | 0x50
             | 0x4d
             | 0xbb
             | 0xbd
@@ -317,7 +356,7 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
                         0xbd | 0x6d => {
                             state(|st| st.volume_delta = (st.volume_delta - 5).max(-200))
                         }
-                        0x4f => {
+                        0x50 => {
                             send(Action::TogglePower);
                         }
                         _ => state(|st| st.hide_stats = !st.hide_stats),
@@ -348,17 +387,20 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
         }
         return false;
     }
-    if ctrl && !alt && !shift && matches!(vk, 0x43 | 0x56) {
-        if !repeating {
-            if vk == 0x43 {
-                send(Action::Copy(native::clipboard_version()));
+    if ctrl && !alt && matches!(vk, 0x43 | 0x56) {
+        if !repeating && unsafe { GetForegroundWindow() } == hwnd {
+            let version = native::clipboard_version();
+            if vk == 0x43 && !shift {
+                send(Action::Copy(version));
+            } else if let Some(epoch) = state(|s| s.input.as_ref().and_then(InputQueue::epoch)) {
+                let intent = match (vk, shift) {
+                    (0x43, true) => Intent::Pull,
+                    (0x56, true) => Intent::Push,
+                    _ => Intent::Paste,
+                };
+                submit_clipboard(epoch, version, intent);
             } else {
-                match native::read_clipboard(hwnd) {
-                    Ok(text) => {
-                        send(Action::Request(Command::Paste(text)));
-                    }
-                    Err(_) => status("No usable Windows clipboard text"),
-                }
+                status("Input offline");
             }
         }
         return true;
@@ -412,15 +454,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 character(c);
             }
         }
+        WM_SETFOCUS => state(|s| {
+            if let Some(c) = &mut s.clipboard {
+                c.focus(s.view.is_some());
+            }
+        }),
+        WM_CLIPBOARDUPDATE => {
+            if unsafe { GetForegroundWindow() } == hwnd {
+                state(|s| {
+                    if let (Some(input), Some(client)) = (&s.input, &mut s.clipboard) {
+                        client.changed(input);
+                    }
+                });
+            }
+        }
         WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE => {
             state(|st| {
                 st.text = Characters::default();
                 // A late clipboard reply from a background display must not
                 // overwrite text in the newly focused window.
-                if msg == WM_KILLFOCUS
-                    && let Some(q) = &st.input
-                {
-                    q.invalidate();
+                if msg == WM_KILLFOCUS {
+                    if let Some(client) = &mut st.clipboard {
+                        client.focus(false)
+                    }
+                    if let Some(q) = &st.input {
+                        q.invalidate()
+                    }
                 }
             });
             cancel_drag();
@@ -610,6 +669,15 @@ pub fn close_lab(hwnd: HWND) -> Result<()> {
     }
     Ok(())
 }
+/// A clipboard owner on this thread can receive a synchronous
+/// WM_DESTROYCLIPBOARD during a worker write. Keep servicing sent messages
+/// during shutdown without dequeuing new keyboard/mouse input.
+pub fn drain_sent() {
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
 pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
     let mut msg = MSG::default();
     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -628,6 +696,7 @@ pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
 pub struct Window(pub HWND);
 impl Drop for Window {
     fn drop(&mut self) {
+        drop(state(|s| s.clipboard.take()));
         if let Some(pane) = state(|s| s.pane.take()) {
             pane.close();
         }
@@ -768,6 +837,12 @@ pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
     ensure!(audio_keys() == (false, -5), "Alt+minus");
     alt(0x53);
     ensure!(take_capture(), "Alt+S");
+    let q = InputQueue::default();
+    q.connection(true);
+    state(|s| s.input = Some(q.clone()));
+    alt(0x50);
+    ensure!(q.power_requested(), "Alt+P");
+    state(|s| s.input = None);
     ensure!(
         !unsafe { IsWindowVisible(hwnd) }.as_bool(),
         "window shown during verification"

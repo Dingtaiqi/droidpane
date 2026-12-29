@@ -5,7 +5,7 @@
 **Zero-root, zero-APK Android screen mirroring & control engine built in Rust — featuring D3D11/DXGI zero-copy decoding, seamless hot rotation, multi-display isolation, and resumable SHA-256 file transfer.**
 
 <p>
-  <a href="CHANGELOG.md"><img alt="Version 0.4.1" src="https://img.shields.io/badge/version-0.4.1-1f6feb?style=flat-square" /></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-1f6feb?style=flat-square" /></a>
   <a href=".github/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/badge/CI-workflow-2f81f7?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-2f81f7?style=flat-square" />
   <img alt="Android" src="https://img.shields.io/badge/Android-API%2029%2B%20(UID%202000)-3fb950?style=flat-square" />
@@ -28,7 +28,7 @@
 - **True D3D11 / DXGI Zero-Copy Pipeline (Windows)** — Decodes H.264 / HEVC via Media Foundation directly onto a shared D3D11 NV12 texture (`IMFDXGIDeviceManager` + `IMFDXGIBuffer::GetResource`) and runs single-pass BT.709 NV12→BGRA crop, scale, and color conversion on `ID3D11VideoProcessor`. An earlier benchmark reached **398.05 FPS on 1080p HEVC** (~2.56% CPU, **2.25 ms** decode+present P50) — **2.98× faster** than CPU NV12 upload, with automatic fallback (`--no-dxgi-zero-copy`) for older drivers.
 - **Zero-Root, Zero-APK Ephemeral Agent** — Streams a single embedded DEX (`droidlink-agent.jar`) straight from binary memory via ADB `sync:` and runs it under standard shell **UID 2000** (`app_process`). Nothing is permanently installed on the phone, and RAII cleanup removes temporary files and forwards on exit.
 - **Seamless Hot Rotation & Multi-Display** — Polls display metadata continuously and reconfigures `VirtualDisplay` + `MediaCodec` in place on rotation or resize with `VIDEO_CONFIG` generation tracking, keeping the last valid frame visible until the new IDR arrives. Mirror up to 16 displays in one process, each with its own decoder, swap chain, input focus and control connection.
-- **Full Desktop Interaction** — Low-latency `LIVE_TOUCH` (up to 10-finger snapshots), `Ctrl+Drag` symmetric pinch-to-zoom, horizontal/vertical scroll wheel, full keyboard + IME UTF-16 surrogate pair → Unicode delivery, on-demand `Ctrl+C` / `Ctrl+V` plain-text clipboard sync (no background polling), Per-Monitor-V2 DPI, borderless fullscreen, and native WIC PNG screenshots.
+- **Full Desktop Interaction** — Low-latency `LIVE_TOUCH` (up to 10-finger snapshots), `Ctrl+Drag` symmetric pinch-to-zoom, horizontal/vertical scroll wheel, full keyboard + IME UTF-16 surrogate pair → Unicode delivery, on-demand `Ctrl+C` / `Ctrl+V` plain-text copy and paste, optional foreground clipboard synchronization, Per-Monitor-V2 DPI, borderless fullscreen, and asynchronous source-resolution PNG screenshots.
 - **Resumable SHA-256 File Transfer (`FilesV2`)** — Drag and drop 1–32 files directly onto the window (or use the CLI/Python SDK) to upload into `/sdcard/Download/` with 256 KiB chunking, prefix SHA-256 verification for mid-stream resume, full-file SHA-256 verification before atomic publish, and no-overwrite protection.
 - **Win32 Named Shared Memory Feed (`DLFB`)** — Exposes a continuous Annex-B GOP snapshot (`Local\DroidLink-*`, 64 B header + up to 32 MiB buffer) guarded by a mutex and `-Retired` event so external consumers (capture pipelines, computer vision, recorders) can attach read-only without touching disk.
 - **Zero-Dependency Python SDK** — `python/droidlink.py` uses only the Python standard library over loopback IPC with progress/cancellation callbacks.
@@ -105,17 +105,33 @@ DroidPane targets a different sweet spot: a native Rust host with Windows D3D11/
 | Right click / `Alt+B` | Back |
 | Middle click / `Alt+H` | Home |
 | Keyboard / IME text | Sends Android `KeyEvent` or Unicode text (synthesizes UTF-16 surrogate pairs) |
-| `Ctrl+C` / `Ctrl+V` | On-demand plain-text clipboard sync (max 256 KiB, no polling) |
+| `Ctrl+C` / `Ctrl+V` | Copy the Android selection / paste Windows text after a confirmed write (256 KiB maximum) |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Pull the current Android clipboard / push Windows text without pasting |
 | Drag & drop (1–32 files) | Sequential `FilesV2` upload to `/sdcard/Download/` with progress in title bar |
 | `Alt+F` or `F11` | Toggle borderless fullscreen (`Esc` exits fullscreen; otherwise forwarded to Android) |
 | `Alt+S` | Save source-resolution PNG screenshot to current directory (no borders/title bar) |
 | `Alt+I` | Toggle FPS, bitrate, decode/present path, latency, and drop stats in title bar |
 | `Alt+M` / `Alt++` / `Alt+-` | Local audio mute toggle / volume ±5% |
-| `Alt+O` | Request screen-off / restore on default display 0 |
+| `Alt+P` | Toggle the power override on display 0 after the first live frame |
 | `Alt+R` | Start/stop recording for the active display window |
 | `Alt+1` / `Alt+2` / `Alt+3` | Live profile switch (Saver / Balanced / Original) |
 | `Alt+T` / `Alt+N` / `Alt+Shift+T` | Re-tile auto panes / rotate monitor / return pane to tiling |
 
+
+### Clipboard, screen power and PNG output
+
+```powershell
+.\droidpane-gui.exe --clipboard auto --turn-screen-off
+.\droidlink.exe screenshot frame.png --codec hevc --width 1920 --height 1080
+```
+
+`--clipboard off` is the default. Explicit copy, paste and text entry remain available. With `auto`, the foreground viewer listens for Windows clipboard changes and checks the Android revision every 500 ms on a separate connection. Opening a session does not export pre-existing text. Switching panes or reconnecting invalidates outstanding work. Keep automatic synchronization off when copying confidential information. Only enable it for a trusted device. Android’s Binder API is preferred. An OEM command fallback requires compatible help output. Permission denial stops the operation.
+
+`--turn-screen-off` requests the default panel override once, after the first valid picture. The CLI stream also accepts this option. Power control uses a dedicated ownership check, with release on video loss or control teardown. Six seconds of silence expires the device-side lease. Android's normal display policy then applies. This cannot unlock a device, override system sleep, or guarantee recovery after an OS failure.
+
+`Alt+S` queues a native-resolution PNG of the current picture. `--screenshot FILE.png` requests one file for a single display. On Windows the `screenshot` subcommand uses a hidden viewer and a bounded wait. Existing files are preserved. GPU readback and WIC encoding are limited to explicit screenshots or diagnostics. No border, HUD or desktop content is copied.
+
+For isolated tests, `droidpane-gui --clipboard-self-test` uses a separate, noninteractive window station. The opt-in `droidlink clipboard-check` temporarily replaces a suitable unlocked phone clipboard with two markers and restores it only while the marker still belongs to the test. Use it on a test device, with no sensitive or rich content on the clipboard. `droidlink panel-check manual` briefly tests the default panel on a lit device. These checks are unavailable over IPC.
 
 ### Multi-Display, Audio & Recording
 
@@ -181,7 +197,7 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 - **`DroidPane requires the ADB shell UID` / `app_process closed before READY: Killed`** — The device agent enforces standard shell **UID 2000** and refuses to run as root (`UID 0`). If your device is rooted and has **ADB Root** enabled (for example in KernelSU/Magisk settings or via `adb root`), disable ADB Root or run `adb unroot` so `adbd` spawns `app_process` as UID 2000.
 - **Older GPU drivers / decode errors** — Pass `--no-dxgi-zero-copy` to force system-memory NV12 upload through D3D11, or `--decoder auto` to allow fallback to FFmpeg if available on `PATH`.
 - **Protected windows (`FLAG_SECURE`)** — Android blocks hardware capture of DRM or secure surfaces; they appear blank or black by OS policy.
-- **OEM restrictions** — Non-public display, input, and clipboard APIs depend on Android version (API 29+) and vendor policy. Clipboard reads/writes are never polled and fail cleanly with `REJECTED` when disallowed.
+- **OEM restrictions** — Non-public display, input, and clipboard APIs depend on Android version (API 29+) and vendor policy. Automatic clipboard sync is opt-in. A refused clipboard or power request leaves video independent. The device may also refuse protected text or an override while locked.
 - **Binary protocol & full reference** — See [ARCHITECTURE.md](ARCHITECTURE.md) for the `DLNK` 28-byte frame format, security/ownership model, and session lifecycle; [GPU.md](GPU.md) for rendering and color probe verification; [droidlink-android/DISPLAY-LAB.md](droidlink-android/DISPLAY-LAB.md) for the private display test harness; and [README.zh-CN.md](README.zh-CN.md) for the full opcode and `DLFB` shared-memory layout tables.
 
 ## Building from Source

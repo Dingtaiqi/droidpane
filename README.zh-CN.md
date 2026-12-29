@@ -1,6 +1,6 @@
 [English](README.md) | **简体中文**
 
-# DroidPane 0.4.1
+# DroidPane 0.5.0
 
 面向已授权 Android 设备的桌面投屏和交互工具。普通 Agent 与实验显示均以标准 ADB shell 用户 UID 2000 运行，不安装 APK。主机支持 Linux 与 Windows x64。同一个 Windows 进程内的多个窗口共享 D3D11 设备，独立执行解码、呈现和交互。视频输出为编码器原始 H.264 或 HEVC 访问单元。Windows 以命名共享内存公开从参数集和最新 IDR 开始、连续到最新发布帧的完整 Annex-B 码流。设计和权限模型见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -36,7 +36,7 @@
 * `--layout FILE` 在正常退出时保存手动放置的窗口。重启时按 Android 显示编号恢复并按当前 DPI 缩放，在已移除的显示器上的位置会重新安排。使用专属文件，已有的非布局文件会被拒绝。Alt+T 保留手动位置，Alt+Shift+T 让当前窗口重新参加平铺。剩余区域放不下时会提示。
 * `--telemetry FILE` 将实时窗口事件按 JSON Lines 写入新文件，`--telemetry -` 将 JSON 输出到标准输出，同时把普通诊断转到标准错误。约每 500 ms 一次采样，另记录录制、档位和关闭事件。各行含 `schema=1`、`display`、`elapsed_ms`、`frames`、`fps_milli`、`video_kbps`、`mailbox_drops`、`sync_skipped`、`generation`、`profile`、`rejected_profile`、`recording`、`audio_mode` 和设备共用的 `audio` 统计。录制状态为 `idle`、`waiting_idr`、`recording`、`finalizing` 或 `failed`。同一进程的多窗音频计数不能相加。
 * 默认对内嵌 Agent 启用自适应码率。`--bitrate` 设置上限。窗口积压、邮箱覆盖和往返时间持续升高时逐步降码率，负载恢复后逐步回升。`--no-abr` 固定码率便于对照。外部 `--jar` 需与宿主配套，可用 `--abr` 显式开启反馈。
-* 息屏只对默认显示 0 请求系统面板覆盖，不执行锁屏、休眠或唤醒。再次按 Alt+O 释放请求，断连时 Agent 尝试恢复。系统拒绝时保留当前状态并显示提示。
+* 息屏只对默认显示 0 请求系统面板覆盖，不执行锁屏、休眠或唤醒。`--turn-screen-off` 在第一幅有效画面后申请一次，Alt+P 可切换。视频断流或控制断连时释放，主机连续 6 秒无响应时由 Agent 释放。系统原有睡眠策略仍然生效。系统拒绝时保留当前状态并显示提示。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -45,18 +45,19 @@
 | 右键、Alt+B | 返回 |
 | 中键、Alt+H | 主页 |
 | 方向键、功能键、Enter、Backspace、Tab、修改键组合 | 发送 Android KeyEvent。在应用文本框中直接输入文字，IME 的 UTF-16 代理对会合成为一个 Unicode 字符 |
-| Ctrl+C、Ctrl+V | 仅在操作时同步纯文本。复制等待 Android 的新内容，粘贴先验证 Android 剪贴板写入。权限不足时提示，不粘贴上一次的内容 |
+| Ctrl+C、Ctrl+V | 显式复制和粘贴。复制等待 Android 的新内容，粘贴先验证 Android 剪贴板写入。权限不足时提示，不粘贴上一次的内容 |
+| Ctrl+Shift+C、Ctrl+Shift+V | 将 Android 当前文本复制到 Windows，或将 Windows 文本送入 Android 剪贴板。后者不触发粘贴 |
 | 拖放 1 至 32 个普通文件 | 工作线程逐个上传至 `/sdcard/Download/`。标题显示文件名、进度与速率。重名拒绝覆盖 |
 | Alt+F 或 F11 | 在当前显示器切换无边框全屏。Esc 退出全屏，实时窗口内的 Esc 交给 Android。关闭窗口可用 Alt+F4 |
-| Alt+S | 按最后成功呈现的源图尺寸写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
+| Alt+S | 按最后成功呈现的源图尺寸异步写 PNG 到当前目录，使用唯一文件名。截图不含窗口边框或标题 |
 | Alt+M、Alt+加号、Alt+减号 | 本地静音或恢复，每次调节 5 个百分点。系统主音量和录音增益保持不变 |
-| Alt+O | 申请息屏或恢复默认显示。仅在当前设备允许时生效 |
+| Alt+P | 申请息屏或恢复默认显示。仅在当前设备允许时生效 |
 | Alt+R | 启停本窗录制，等待首个 IDR、收尾和故障均在标题中显示 |
 | Alt+1、Alt+2、Alt+3 | 切换本屏的节省、均衡和原始档。按启动上限分别取 1/2、3/4、原始尺寸，最多 30、45、原始帧率，码率上限分别取 1/3、2/3、原值。仅内嵌 Agent 实时模式可用 |
 | Alt+T、Alt+N、Alt+Shift+T | 重排自动窗口、将自动分配轮换至下一显示器、释放当前窗口手动位置并重排 |
 | Alt+I | 切换标题栏的帧率、码率、解码与呈现模式、延迟和丢帧统计 |
 
-剪贴板同步不后台轮询。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
+默认 `--clipboard off`，保留显式操作。`--clipboard auto` 仅在前台实时窗口处理变化。Windows 使用剪贴板消息，独立工作线程每 500 ms 核对一次设备代次。连接时不导出已有内容。请只对可信设备启用，处理敏感信息时关闭自动同步。Unicode 文本投递可能使用设备剪贴板，成功后设备中保留此次文本。输入法、目标应用和 OEM 策略可能限制注入、复制或粘贴。纯文本最多 256 KiB。曾发送的写入和输入在断线后不会自动重复。
 
 ## 构建和离线复验
 
@@ -212,8 +213,22 @@ with DroidLink("./target/release/droidlink", display=0) as host:
 | 38 PROFILE_STATUS | 成功时回显原 16 字节，拒绝时 16 字节全零。同屏同序号，成功后新 VIDEO_CONFIG 先于媒体 |
 | 39 ADAPTIVE_AUDIO | 空载荷，在独立音频连接请求自适应批处理，继续使用 32 和 33 返回格式与样本 |
 | 40 LAB_AUDIO | 仅绑定私屏的音频连接。大端 u32，0 为 legacy，1 为 adaptive。只允许 shell 混音，返回静音 PCM 与实际时间戳 |
+| 41 CLIP_OPEN | 新连接握手，只建立代次，不回传之前的内容 |
+| 42 CLIP_POLL、43 CLIP_READ | 只请求新文本或显式读取，空载荷 |
+| 44 CLIP_WRITE、45 CLIP_UPDATE | 1 至 262144 字节 UTF-8 纯文本，禁止 NUL |
+| 46 CLIP_TRIAL | 显式设备自检，16 字节随机标记。原内容仅留在设备上 |
+
+剪贴板独立连接使用 `pts_us` 表示代次，握手从 1 开始。写入后回读确认，ACK 推进代次。过期请求、跨连接响应和重复推送均不发布。普通交互与剪贴板通道分别维护序号。
 
 输入请求序号从 1 递增，跳过 0。ACK、拒绝和文本回复均须匹配请求的显示编号与序号。握手和一组手势结束的 ACK 仍用 0。生产宿主与 Agent 必须配套更新。
+
+## 免安装交互自检
+
+在 Windows 上可用 `droidlink screenshot frame.png --codec hevc --width 1920 --height 1080` 启动有时限的隐藏单窗截图。也可使用 `droidpane-gui --screenshot frame.png`。PNG 使用实际解码分辨率及方向，拒绝覆盖已有文件。窗口变化、文件操作和编码失败不会触发自动重放。
+
+`droidpane-gui --clipboard-self-test` 使用独立的不可见窗口站。仅在测试手机已解锁、剪贴板为空或只含普通测试文本时运行 `droidlink clipboard-check`。该命令会短暂替换设备剪贴板，结束时仅在仍持有本次标记时回填原项。用户中途修改的内容优先。Android 优先使用 `IClipboard`，仅在对应接口不存在且设备公开了兼容子命令时才尝试 `cmd clipboard`。应用策略与敏感标记会限制可用范围。
+
+`droidlink panel-check manual` 会短暂关闭主屏并主动恢复。`disconnect`、`silent` 和 `interrupt` 分别测试控制连接断开、续期停止和独立控制台中断。只在可用、亮屏的测试手机上执行。系统拒绝时不会模拟电源键。设备掉电或系统服务崩溃时无法保证恢复。
 
 ## 原生窗口与性能复现
 

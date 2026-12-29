@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-29
+
+### Added
+- Optional foreground clipboard synchronization and explicit pull and push shortcuts. An isolated Windows station tests native messages. A separate device test checks temporary text markers and restoration.
+- Source-resolution PNG output from a retained frame, with asynchronous readback, encoding and no-overwrite publication.
+- Default-display power override after the first live picture, a device-side expiry and explicit release on video loss.
+
+### Changed
+- Use `Alt+P` for panel power. Private display sessions require the standard ADB shell identity and the embedded agent.
+
 ## [0.4.1] - 2026-12-27
 
 ### Changed

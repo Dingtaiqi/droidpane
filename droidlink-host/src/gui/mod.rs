@@ -20,6 +20,8 @@ mod tiling;
 #[cfg(windows)]
 mod bench;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod decoder;
 #[cfg(windows)]
 mod native;
@@ -52,7 +54,7 @@ mod win {
     use super::{
         decoder::ComMfGuard,
         panes::{self, Group},
-        renderer::{D3D11Renderer, SharedDevice},
+        renderer::{D3D11Renderer, Screenshots, SharedDevice},
     };
     use super::{
         input::{self, Feedback, InputQueue},
@@ -103,6 +105,10 @@ mod win {
         close_first: Option<u32>,
         lab_abr: bool,
         adaptive: Option<bool>,
+        clipboard_auto: Option<bool>,
+        turn_screen_off: bool,
+        screenshot: Option<PathBuf>,
+        one_shot: bool,
         record: Option<PathBuf>,
         record_dir: Option<PathBuf>,
         record_format: Format,
@@ -144,6 +150,10 @@ mod win {
                 close_first: None,
                 lab_abr: false,
                 adaptive: None,
+                clipboard_auto: None,
+                turn_screen_off: false,
+                screenshot: None,
+                one_shot: false,
                 record: None,
                 record_dir: None,
                 record_format: Format::Mp4,
@@ -189,6 +199,11 @@ mod win {
   --fps N                Target FPS (default 60)
   --bitrate BPS          Video bitrate ceiling (default 8000000)
   --no-abr               Keep the fixed video bitrate
+  --clipboard auto|off   Sync new text in the focused live window (default off)
+  --clipboard-self-test  Use a fresh, noninteractive Windows clipboard only
+  --turn-screen-off      Turn off display 0 once after its first live frame
+  --screenshot FILE.png  Asynchronously save a native-resolution PNG (new file)
+                         With --hidden alone, exit after capture (30 s deadline)
   --audio                Duplicate allowed playback to one WASAPI output
   --audio-mode legacy|adaptive   Enable audio, choose timing and buffering
   --record-dir DIR       New independent MP4 file for every display
@@ -216,7 +231,8 @@ mod win {
   --live-seconds N       Stop a live session after 1..600 seconds
 
 Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
-         Alt+I statistics | Alt+O panel on/off (display 0) | Ctrl+C / Ctrl+V sync | Ctrl+Drag pinch
+         Alt+I statistics | Alt+P panel on/off (display 0) | Ctrl+Drag pinch
+         Ctrl+C/V copy selection or paste | Ctrl+Shift+C/V pull/push clipboard
          Alt+M local mute | Alt+Plus / Alt+Minus volume
          Alt+R toggle recording | Alt+1/2/3 economy/balanced/original
          Alt+T retile | Alt+N next monitor | Alt+Shift+T release this placement
@@ -246,6 +262,28 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "--lab-abr" => o.lab_abr = true,
                     "--no-abr" => o.adaptive = Some(false),
                     "--abr" => o.adaptive = Some(true),
+                    "--clipboard" => {
+                        ensure!(o.clipboard_auto.is_none(), "choose --clipboard once");
+                        i += 1;
+                        o.clipboard_auto = Some(match args.get(i).map(String::as_str) {
+                            Some("auto") => true,
+                            Some("off") => false,
+                            _ => bail!("expected --clipboard auto|off"),
+                        });
+                    }
+                    "--turn-screen-off" => o.turn_screen_off = true,
+                    "--screenshot" => {
+                        i += 1;
+                        let path = PathBuf::from(args.get(i).context("missing screenshot path")?);
+                        ensure!(
+                            o.screenshot.is_none()
+                                && path
+                                    .extension()
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("png")),
+                            "choose one PNG file"
+                        );
+                        o.screenshot = Some(path);
+                    }
                     "--audio" => o.audio = true,
                     "--no-audio" => {
                         o.audio = false;
@@ -417,6 +455,32 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 !o.lab_fixed || o.lab_bars,
                 "--lab-fixed requires --lab-bars"
             );
+            if let Some(path) = &o.screenshot {
+                ensure!(
+                    o.displays.len() == 1 && !o.ui_test,
+                    "--screenshot requires one display without --ui-self-test"
+                );
+                ensure!(
+                    o.record.as_ref() != Some(path)
+                        && o.telemetry.as_ref() != Some(path)
+                        && o.layout.as_ref() != Some(path),
+                    "use separate output paths"
+                );
+                ensure!(!path.try_exists()?, "screenshot destination already exists");
+                if o.hidden
+                    && o.live_seconds.is_none()
+                    && matches!(
+                        o.mode,
+                        Mode::Live | Mode::Shm(_) | Mode::Demo { seconds: None }
+                    )
+                {
+                    ensure!(!o.lab_bars, "use --live-seconds for the private color lab");
+                    o.one_shot = true;
+                    if matches!(o.mode, Mode::Live) {
+                        o.live_seconds = Some(30);
+                    }
+                }
+            }
             if let Some(t) = o.close_first {
                 ensure!(
                     o.lab_bars
@@ -495,7 +559,70 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 o.layout.is_none() || !o.hidden,
                 "saved placement requires visible windows"
             );
+            ensure!(
+                o.clipboard_auto != Some(true)
+                    || (matches!(o.mode, Mode::Live)
+                        && o.jar.is_none()
+                        && !o.hidden
+                        && !o.lab_bars),
+                "automatic clipboard requires a visible live window and the embedded agent"
+            );
+            ensure!(
+                !o.turn_screen_off
+                    || (matches!(o.mode, Mode::Live)
+                        && o.displays.contains(&0)
+                        && o.jar.is_none()
+                        && !o.lab_bars),
+                "--turn-screen-off requires live display 0 and the embedded agent"
+            );
             Ok(Some(o))
+        }
+    }
+
+    #[cfg(test)]
+    mod options {
+        use super::GuiOpts;
+        fn parse(line: &str) -> Option<GuiOpts> {
+            GuiOpts::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
+                .ok()
+                .flatten()
+        }
+        #[test]
+        fn capture_is_bounded_and_uses_an_independent_destination() {
+            let path = format!("--screenshot {}.png", crate::session::unique().unwrap());
+            let live = parse(&format!("--hidden {path}")).unwrap();
+            assert!(live.one_shot && live.live_seconds == Some(30));
+            assert!(
+                !parse(&format!("--hidden --live-seconds 5 {path}"))
+                    .unwrap()
+                    .one_shot
+            );
+            assert!(!parse(&format!("--hidden --bench {path}")).unwrap().one_shot);
+            for invalid in [
+                "--screenshot bad.bmp",
+                "--screenshot file.png --telemetry file.png",
+                "--ui-self-test --screenshot dummy.png",
+                "--displays 0,2 --screenshot dummy.png",
+            ] {
+                assert!(parse(invalid).is_none());
+            }
+        }
+        #[test]
+        fn clipboard_and_power_require_the_correct_session() {
+            assert!(parse("--clipboard auto --turn-screen-off").is_some());
+            assert!(parse("--displays 2,0 --turn-screen-off").is_some());
+            assert!(parse("--clipboard off --demo").is_some());
+            for invalid in [
+                "--clipboard always",
+                "--clipboard auto --jar older.jar",
+                "--clipboard auto --hidden --live-seconds 3",
+                "--clipboard auto --demo",
+                "--turn-screen-off --display 2",
+                "--turn-screen-off --demo",
+                "--turn-screen-off --jar older.jar",
+            ] {
+                assert!(parse(invalid).is_none());
+            }
         }
     }
 
@@ -573,6 +700,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     }
 
     pub fn run_gui(args: &[String]) -> Result<()> {
+        if matches!(args,[flag] if flag=="--clipboard-self-test") {
+            return super::clipboard::self_test();
+        }
         if let [flag, path, codec, format] = args
             && flag == "--record-probe"
         {
@@ -731,38 +861,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     *frames,
                     opts.vsync,
                     opts.zero_copy,
+                    opts.screenshot.as_deref(),
                     pump_messages,
                 )
             }
             Mode::Live | Mode::Shm(_) => viewer(opts, gpu, group, index),
-        }
-    }
-
-    fn screenshot(renderer: &D3D11Renderer) -> Result<PathBuf> {
-        use std::io::Write;
-        let pixels = renderer.png()?;
-        let path =
-            std::env::current_dir()?.join(format!("DroidPane-{}.png", crate::session::unique()?));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        if let Err(err) = file.write_all(&pixels).and_then(|()| file.flush()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(err.into());
-        }
-        Ok(path)
-    }
-    fn save_request(renderer: &D3D11Renderer) {
-        if window::take_capture() {
-            match screenshot(renderer) {
-                Ok(path) => window::status(format!("Saved {}", path.display())),
-                Err(e) => {
-                    eprintln!("screenshot failed: {e:#}");
-                    window::status("Screenshot failed");
-                }
-            }
         }
     }
 
@@ -782,6 +885,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let start = Instant::now();
         let mut last_title = start;
         let mut idx = 0u64;
+        let mut captures = Screenshots::new(opts.screenshot.clone());
         let mut buf = Vec::new();
         let mut samples = VecDeque::with_capacity(240);
         loop {
@@ -830,7 +934,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "wrong source PNG dimensions"
                 );
                 crate::report!(
-                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume,Alt+R,Alt+1/2/3,Alt+T,Alt+N",
+                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume,Alt+R,Alt+1/2/3,Alt+T,Alt+N,Alt+P",
                     bytes.len(),
                     renderer.path()
                 );
@@ -838,8 +942,11 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     window::check_placement(hwnd)?;
                     break;
                 }
-            } else {
-                save_request(&renderer);
+            } else if captures.tick(&renderer, true)? && opts.one_shot {
+                break;
+            }
+            if opts.one_shot && start.elapsed() >= Duration::from_secs(30) {
+                break;
             }
             idx += 1;
             if last_title.elapsed() >= Duration::from_millis(250) {
@@ -854,6 +961,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 break;
             }
         }
+        captures.finish(&renderer)?;
         crate::report!(
             "demo renderer={} frames={} p50_us={} p99_us={} fps={:.2}",
             renderer.label(),
@@ -893,6 +1001,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         generation: u64,
         times: video::FrameTimes,
         frames: Mailbox,
+        input: InputQueue,
     }
     impl Decoder {
         fn reset(&mut self) {
@@ -988,6 +1097,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             self.stop.store(true, Ordering::Release);
             // Session watchers and READY loops observe this viewer's cancellation scope.
             for job in self.jobs.drain(..) {
+                while !job.is_finished() {
+                    window::drain_sent();
+                    thread::sleep(Duration::from_millis(2));
+                }
                 if job.join().is_err() {
                     eprintln!("GUI worker stopped unexpectedly");
                 }
@@ -997,15 +1110,29 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
     type Transfer = Arc<Mutex<Option<String>>>;
 
     fn interaction(
+        hwnd: HWND,
         workers: &mut Workers,
         target: DisplayLink,
         opts: &GuiOpts,
         transfer: Transfer,
+        queue: InputQueue,
     ) -> mpsc::Receiver<Feedback> {
-        let queue = InputQueue::default();
         let (files_tx, files_rx) = mpsc::sync_channel::<Vec<PathBuf>>(4);
         let (notice, feedback) = mpsc::sync_channel(16);
-        window::connect(queue.clone(), files_tx);
+        let clip = if !opts.hidden && !target.is_lab() {
+            let (client, worker) = super::clipboard::Client::new(
+                hwnd,
+                opts.clipboard_auto == Some(true),
+                queue.clone(),
+                notice.clone(),
+                target.clone(),
+            );
+            workers.spawn(move |_| worker.run());
+            Some(client)
+        } else {
+            None
+        };
+        window::connect(queue.clone(), files_tx, clip);
         let display = opts.display;
         let pinned = target.adb.clone();
         let events = notice.clone();
@@ -1145,7 +1272,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         while !stop.load(Ordering::Acquire) && !control::cancelled() {
             let res = target.open().and_then(|mut session| {
                 let frames = dec.frames.clone();
-                video::stream_timed(
+                let result = video::stream_timed(
                     &mut session.io,
                     cfg,
                     session.rtt_us,
@@ -1159,6 +1286,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     |h, mode, gop, timing, total| {
                         ensure!(!stop.load(Ordering::Acquire), "session stopped");
                         let Some(g) = gop else {
+                            if h.kind == Kind::Display && mode.width == 0 {
+                                dec.input.video_lost(dec.generation);
+                            }
                             if matches!(h.kind, Kind::Display | Kind::VideoConfig) {
                                 dec.reset();
                             } else {
@@ -1177,7 +1307,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         retry_delay = 0;
                         Ok(true)
                     },
-                )
+                );
+                dec.input.video_lost(dec.generation);
+                result
             });
             if stop.load(Ordering::Acquire) || control::cancelled() {
                 break;
@@ -1216,13 +1348,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     }
                 }
                 Feedback::Copied(epoch, version, text) => {
-                    if !window::current_copy(hwnd, epoch) {
-                        continue;
-                    }
-                    match native::write_clipboard(hwnd, version, &text) {
-                        Ok(()) => window::status("Copied from Android"),
-                        Err(_) => window::status("Clipboard busy or changed, copy skipped"),
-                    }
+                    window::copied(hwnd, epoch, version, text)
                 }
             }
         }
@@ -1246,7 +1372,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let choice = opts.decoder;
         let output = frames.clone();
         // Construct and destroy the MF/COM state on a single worker.
+        let queue = InputQueue::default();
+        let input = queue.clone();
         let make_decoder = move || Decoder {
+            input,
             decoder: None,
             choice,
             device,
@@ -1279,6 +1408,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         if live && (opts.record_dir.is_some() || index == 0 && opts.record.is_some()) {
             start_record(&mut recorder, true);
         }
+        let mut captures = Screenshots::new(opts.screenshot.clone());
         let mut workers = Workers::new();
         let transfer = Transfer::default();
         let events = if let Some(target) = pinned {
@@ -1291,7 +1421,14 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 seconds: 0,
                 codec: u32::from(opts.codec == Codec::Hevc),
             };
-            let events = interaction(&mut workers, target.clone(), opts, transfer.clone());
+            let events = interaction(
+                hwnd,
+                &mut workers,
+                target.clone(),
+                opts,
+                transfer.clone(),
+                queue.clone(),
+            );
             let record = opts.media.feeds[index].clone();
             let controls = opts.jar.is_none().then(|| profile.clone());
             let adaptive = opts.adaptive.unwrap_or(opts.jar.is_none());
@@ -1356,6 +1493,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
         let mut bgra = 0u64;
         let mut last_present = None;
         let mut max_gap = 0;
+        // The launch override is one-shot. Reconnecting a stopped input
+        // channel must never darken a panel that the agent has restored.
+        let mut initial_off = opts.turn_screen_off && opts.display == 0;
         let mut progress = Instant::now();
         loop {
             if index == 0
@@ -1498,6 +1638,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         max_gap = max_gap.max(now.duration_since(last).as_micros());
                     }
                     last_present = Some(now);
+                    if live && new {
+                        queue.presented(p.generation);
+                    }
                     if opts.displays.len() > 1 && progress.elapsed() >= Duration::from_secs(1) {
                         crate::report!(
                             "present display={} seconds={:.3} frames={} path={} max_gap_us={max_gap}",
@@ -1544,6 +1687,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 None => {}
             }
             if active.is_some() {
+                if initial_off && window::power_off() {
+                    initial_off = false;
+                }
                 if opts.lab_bars && probes > 0 {
                     if opts.lab_controls && !controls_sent {
                         controls_sent = window::exercise_input(hwnd)?;
@@ -1554,9 +1700,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         drop_sent = true;
                     }
                 }
-                save_request(&renderer);
-            } else if window::take_capture() {
-                window::status("Waiting for the next frame");
+            }
+            let saved = captures.tick(&renderer, active.is_some())?;
+            if opts.one_shot && (saved || start.elapsed() >= Duration::from_secs(30)) {
+                break;
             }
             let state = recorder.poll();
             let current = (profile.current(), profile.rejected());
@@ -1626,6 +1773,10 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     state => super::layout::viewer_title(&base, Some(state == RecordState::Failed)),
                 };
                 detail.push_str(&format!(" · profile {}", current.0));
+                if opts.clipboard_auto == Some(true) {
+                    detail.push_str(" · clipboard ");
+                    detail.push_str(window::clipboard_status());
+                }
                 let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(text) = progress {
                     window::set_title(hwnd, &format!("{title} · {text}"), "");
@@ -1690,6 +1841,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             audio: opts.media.speaker.as_ref().map(|s| s.metrics()),
         })?;
         finished?;
+        captures.finish(&renderer)?;
         if opts.lab_switch && index == 0 {
             ensure!(
                 saw_economy

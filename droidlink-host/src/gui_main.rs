@@ -9,6 +9,8 @@ mod adb;
 mod audio_link;
 #[allow(dead_code)]
 mod bridge;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod clipboard;
 #[allow(dead_code)]
 mod control;
 #[allow(dead_code)]
