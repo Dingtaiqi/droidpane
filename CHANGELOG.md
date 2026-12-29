@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- Native per-window HUD with `Alt+O` and `--hud`. The overlay is off by default and never enters PNG or recording output.
+- Arrival-jitter feedback and rate-limited sync frame recovery. Use `--adaptive-bitrate` or `--no-abr` for comparisons.
+- Offline `abr-check` queue and loss simulations and Windows `--feedback` reconnect exercises.
+
+### Fixed
+- Expire unacknowledged probes and bitrate changes so profile switching remains available. A late matching acknowledgement is retired once.
+- Keep the last valid picture until a complete random-access picture arrives. A sync request reply never qualifies as a key picture.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

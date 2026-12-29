@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -123,6 +124,9 @@ class State:
         self.codec, self.aus = codec, aus
         self.start = micros()
         self.limit = MIN_SECONDS
+        self.feedback = False
+        self.rates = []
+        self.refresh = []
         self.lock = threading.RLock()
         self.retry = threading.Condition(self.lock)
         self.retried = {}
@@ -209,6 +213,40 @@ class Smart(Base):
                 state.launches.pop(tag, None)
 
 
+class Feedback:
+    """A bounded responder only for the isolated feedback regression."""
+    def __init__(self, state, sock, generation):
+        self.state, self.sock, self.generation = state, sock, generation
+        self.next = {1: 1, 34: 1, 47: 1}
+        self.sync = False
+
+    def pump(self, deadline):
+        while not self.state.stop.is_set():
+            delay = max(0, deadline - time.perf_counter())
+            if not select.select([self.sock], [], [], delay)[0]:
+                return
+            k, display, seq, data = frame(self.sock)
+            require(k in self.next and display == DISPLAY and seq == self.next[k],
+                    "bad per-stream feedback command or sequence")
+            self.next[k] += 1
+            if k == 1:
+                require(not data, "unexpected probe payload")
+                send(self.sock, 2, DISPLAY, seq, micros())
+            elif k == 34:
+                require(len(data) == 4, "bad bitrate payload")
+                rate, = struct.unpack(">I", data)
+                require(1_600_000 <= rate <= 8_000_000, "bitrate outside source bounds")
+                self.state.rates.append((self.generation, rate))
+                self.state.log(f"fixture_rate generation={self.generation} seq={seq} bps={rate}")
+                send(self.sock, 35, DISPLAY, seq, micros(), data)
+            else:
+                require(not data, "unexpected sync request payload")
+                self.state.refresh.append((self.generation, seq))
+                self.state.log(f"fixture_idr generation={self.generation} seq={seq}")
+                self.sync = True
+                send(self.sock, 48, DISPLAY, seq, micros(), struct.pack(">I", 1))
+
+
 class Forward(Base):
     def session(self, sock, state):
         tag = read(sock, 32)
@@ -258,13 +296,34 @@ class Forward(Base):
         send(sock, 29, DISPLAY, data=struct.pack(">6I", cid, *body))
         seq = 0
         start = time.perf_counter()
+        control_link = Feedback(state, sock, number) if state.feedback else None
+        stressed = state.feedback and number == len(CUTS)+1
+        # Withhold the initial key picture from the last generation only.
+        # Its very first wire frame is still sequence 0. Reject recovery by
+        # the next periodic IDR if no host request was actually observed.
+        i = 1 if stressed else 0
+        waiting = stressed
         while not state.stop.is_set():
-            i = seq % len(state.aus)
-            t = micros()
+            due = start + seq/FPS
+            if control_link is not None:
+                delay = .029 if stressed and seq % 2 and 8 <= seq < 98 else 0
+                control_link.pump(due + delay)
+                if control_link.sync:
+                    i = 0
+                    control_link.sync = False
+                    waiting = False
+                require(not waiting or seq < 18, "host did not request an early IDR")
+                t = round(due*1e6)
+            else:
+                t = micros()
             send(sock, 15, DISPLAY, seq, t, struct.pack(">Q", t-100))
             send(sock, 6, DISPLAY, seq, t-500, state.aus[i], int(i == 0))
+            i = (i + 1) % len(state.aus)
             seq += 1
-            state.stop.wait(max(0, start + seq/FPS - time.perf_counter()))
+            if control_link is None:
+                state.stop.wait(max(0, start + seq/FPS - time.perf_counter()))
+            else:
+                control_link.pump(start + seq/FPS)
             if number <= len(CUTS) and seq >= COUNT and number in state.presented:
                 break
         if state.stop.is_set() or number > len(CUTS):
@@ -336,6 +395,18 @@ def check(state, result):
         if not ok:
             state.error(msg)
     test(result == 0, f"GUI exit {result}")
+    if state.feedback:
+        last = len(CUTS)+1
+        rates = [x for generation, x in state.rates if generation == last]
+        requests = [x for generation, x in state.refresh if generation == last]
+        test(bool(requests) and requests[0] == 1 and "reason=references" in raw,
+             "missing reference recovery request")
+        test(len(rates) >= 2 and min(rates) < 8_000_000 and rates[-1] == 8_000_000,
+             "missing bitrate backoff or recovery")
+        test(raw.count("idr_picture display=17") >= 1 and "complete=true" in raw,
+             "sync acknowledged but no decodable IDR")
+        test("idr_timeout" not in raw and "feedback timeout" not in raw, "feedback timeout")
+        state.log(f"feedback_summary final_rates={rates} idr_commands={len(requests)}")
     test(len(state.cuts) == len(CUTS), "missing cut")
     test(len(state.videos) == len(ids), "unexpected session count")
     test(list(map(int, decoder_ids)) == ids, "missing MF decoder generation")
@@ -411,6 +482,8 @@ def run(args, codec, rows):
     root = args.bin
     aus, encoder = synth(codec, args.ffmpeg, root)
     state = State(codec, aus, args.jar_sha256)
+    state.feedback = args.feedback
+    prefix = "offline-feedback" if args.feedback else "offline-reconnect"
     state.log(f"fixture=loopback-only display=17 hidden=true audio=false codec={codec} encoder={encoder} source=testsrc2/1280x720/30/bt709")
     state.log(f"gui_sha256={args.gui_sha256} mock_lf_sha256={MOCK_SHA} embedded_jar_expected={args.jar_sha256}")
     with Server(Smart, state) as adb, Server(Forward, state) as video:
@@ -422,8 +495,11 @@ def run(args, codec, rows):
                    ANDROID_SERIAL="PANE_OFFLINE", DP_FIXTURE_PORT=str(video.port),
                    PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
         calibrate(root, env, state)
-        telemetry = report_path(root, f"offline-reconnect-{codec}.jsonl")
-        gui = [str(root / "droidpane-gui.exe"), "--hidden", "--no-abr", "--no-audio",
+        if args.feedback:
+            state.limit = max(26, state.limit)
+            state.log(f"feedback_test seconds={state.limit} missing_key=true alternating_delay_ms=29")
+        telemetry = report_path(args.output, f"{prefix}-{codec}.jsonl")
+        gui = [str(root / "droidpane-gui.exe"), "--hidden", "--adaptive-bitrate" if args.feedback else "--no-abr", "--no-audio",
                 "--bitrate", "8000000", "--telemetry", "-",
                 "--serial", "PANE_OFFLINE", "--display", str(DISPLAY), "--fps", str(FPS),
                 "--width", str(WIDTH), "--height", str(HEIGHT), "--decoder", "mf",
@@ -472,7 +548,7 @@ def run(args, codec, rows):
            f"control_pongs={state.pings} watcher_cleanups={state.reaped} jars_checked={state.checks} "
            f"exit={result} errors={len(state.errors)}")
     state.log(msg)
-    report_path(root, f"offline-reconnect-{codec}.log").write_text("\n".join(state.trace)+"\n", encoding="utf8")
+    report_path(args.output, f"{prefix}-{codec}.log").write_text("\n".join(state.trace)+"\n", encoding="utf8")
     print(msg, flush=True)
     if not ok:
         print("\n".join(state.trace[-32:]), flush=True)
@@ -497,9 +573,14 @@ def main():
     parser.add_argument("--jar-sha256", required=True, type=sha256_argument, help="trusted embedded agent hash")
     parser.add_argument("--ffmpeg", type=Path, help="path to ffmpeg.exe (default: search PATH)")
     parser.add_argument("--codec", choices=["h264", "hevc", "both"], default="both")
+    parser.add_argument("--feedback", action="store_true", help="Exercise jitter, backoff and actual IDR recovery")
+    parser.add_argument("--output", type=Path, help="Dedicated existing parent for the review directory")
     args = parser.parse_args()
     require(os.name == "nt" and sys.dont_write_bytecode, "requires Windows python -B")
     args.bin = args.bin.absolute()
+    args.output = (args.output or args.bin).absolute()
+    require(args.output.is_dir() and args.output.parent != args.output and not args.output.is_symlink(),
+            "provide an existing test output directory")
     require(args.bin.is_dir() and args.bin.parent != args.bin, "provide a dedicated test directory")
     require(digest(args.bin / "droidpane-gui.exe") == args.gui_sha256, "unexpected GUI binary")
     require(MOCK.is_absolute() and not re.search(r"[!%&^|<>]", str(MOCK)), "unsupported mock command path")
@@ -511,8 +592,8 @@ def main():
 
 def run_all(args):
     codecs = ["h264", "hevc"] if args.codec == "both" else [args.codec]
-    name = "offline-reconnect" + ("" if len(codecs) == 2 else "-" + args.codec)
-    with report_path(args.bin, name + ".csv").open("w", encoding="utf8", newline="") as report:
+    name = ("offline-feedback" if args.feedback else "offline-reconnect") + ("" if len(codecs) == 2 else "-" + args.codec)
+    with report_path(args.output, name + ".csv").open("w", encoding="utf8", newline="") as report:
         writer = csv.writer(report)
         writer.writerow(["codec", "cut", "mode", "generation", "stream_reopened_us", "first_present_observed_us",
                          "run_direct_frames", "run_max_gap_us", "gui_exit", "verdict"])

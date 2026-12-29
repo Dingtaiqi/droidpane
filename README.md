@@ -5,7 +5,7 @@
 **Zero-root, zero-APK Android screen mirroring & control engine built in Rust — featuring D3D11/DXGI zero-copy decoding, seamless hot rotation, multi-display isolation, and resumable SHA-256 file transfer.**
 
 <p>
-  <a href="CHANGELOG.md"><img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-1f6feb?style=flat-square" /></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.6.0" src="https://img.shields.io/badge/version-0.6.0-1f6feb?style=flat-square" /></a>
   <a href=".github/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/badge/CI-workflow-2f81f7?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-2f81f7?style=flat-square" />
   <img alt="Android" src="https://img.shields.io/badge/Android-API%2029%2B%20(UID%202000)-3fb950?style=flat-square" />
@@ -112,11 +112,25 @@ DroidPane targets a different sweet spot: a native Rust host with Windows D3D11/
 | `Alt+S` | Save source-resolution PNG screenshot to current directory (no borders/title bar) |
 | `Alt+I` | Toggle FPS, bitrate, decode/present path, latency, and drop stats in title bar |
 | `Alt+M` / `Alt++` / `Alt+-` | Local audio mute toggle / volume ±5% |
+| `Alt+O` | Toggle the performance overlay for this window |
 | `Alt+P` | Toggle the power override on display 0 after the first live frame |
 | `Alt+R` | Start/stop recording for the active display window |
 | `Alt+1` / `Alt+2` / `Alt+3` | Live profile switch (Saver / Balanced / Original) |
 | `Alt+T` / `Alt+N` / `Alt+Shift+T` | Re-tile auto panes / rotate monitor / return pane to tiling |
 
+
+### Live performance and recovery
+
+```powershell
+.\droidpane-gui.exe --hud --adaptive-bitrate --bitrate 8000000 --codec hevc
+.\droidlink.exe abr-check 16 > feedback.csv
+```
+
+`Alt+O` toggles a per-window Win32 overlay. Start with `--hud` to enable it immediately. It reports FPS, bitrate, decode and presentation P50/P99, audio/video clock error, recording and clipboard state. It uses an independent layered window. No overlay surface or painter exists while disabled. Screenshots and recordings remain free of the overlay. Use `Alt+I` to toggle the existing title-bar counters separately.
+
+The embedded agent defaults to `--adaptive-bitrate` (`--abr`). The receiver smooths arrival gaps relative to Android's send clock and combines them with socket backlog, mailbox replacements, sink time and RTT growth. The bitrate never exceeds the active profile. A lost reference chain or the first recovery step after congestion may trigger a rate-limited keyframe request. The receiver uses actual parameter sets and NAL units to confirm recovery. A codec can decline the request and continue periodic refresh. `--no-abr` disables feedback and explicit refresh. A custom external agent does not receive the new refresh opcode.
+
+`abr-check` runs without a device and prints a deterministic CSV. Each cycle combines a capacity drop, alternating delay and two omitted access units at the local GOP sink. See the [Windows recovery fixture](conformance/offline-reconnect/README.md) for a loopback test with real hardware decoding and feedback.
 
 ### Clipboard, screen power and PNG output
 
@@ -143,7 +157,7 @@ For isolated tests, `droidpane-gui --clipboard-self-test` uses a separate, nonin
 - **Multi-display sessions**: `--displays A,B` mirrors up to 16 displays in a single Windows process sharing one D3D11 device, with DPI-aware tiling (`Alt+T` / `Alt+N` / `Alt+Shift+T`) and persistent window placement (`--layout FILE`).
 - **Audio forwarding & A/V sync** — `--audio` requests Android playback capture and uses a shared-mode WASAPI event stream for Windows output. The embedded agent defaults to `--audio-mode adaptive` and adjusts jitter buffering from P95 arrival jitter. Select `--audio-mode legacy` to minimize visual delay.
 - **Independent & crash-resilient recording**: `--record-dir DIR` records each display to its own file, `Alt+R` toggles the active window's recording, and `--record-format fmp4` commits ~0.5 s fragments so interrupted recordings remain decodable up to the last committed fragment.
-- **Live quality profiles & ABR**: `Alt+1` / `Alt+2` / `Alt+3` switch between Power-Saver, Balanced, and Original caps (resolution, FPS, bitrate) at runtime without dropping input or audio; `--no-abr` locks a fixed bitrate ceiling.
+- **Live quality profiles & ABR** — `Alt+1` / `Alt+2` / `Alt+3` switch between Power-Saver, Balanced, and Original caps (resolution, FPS, bitrate) at runtime without dropping input or audio; `--no-abr` locks a fixed bitrate ceiling.
 - **Structured telemetry**: `--telemetry FILE` (or `-` for stdout) emits JSON Lines (~500 ms interval plus recording/profile/close events).
 
 ## CLI & Python Automation
