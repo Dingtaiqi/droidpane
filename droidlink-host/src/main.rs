@@ -269,18 +269,21 @@ impl Options {
     ) -> Result<String> {
         for attempt in 0..=retries {
             control::active()?;
-            let mut lease = None;
             let result = Session::open(pinned, self.jar.as_deref()).and_then(|mut s| {
-                video::real(&mut s.io, c, s.rtt_us, attempt, extras, || {
+                let mut lease = None;
+                let outcome = video::real(&mut s.io, c, s.rtt_us, attempt, extras, || {
                     if blank && attempt == 0 {
                         match panel::Lease::begin(pinned.clone()) {
                             Ok(active) => lease = Some(active),
                             Err(e) => eprintln!("panel worker unavailable: {e:#}; video continues"),
                         }
                     }
-                })
+                });
+                // Stop the panel heartbeat before this video session cleans
+                // up its forward. A stalled ADB command must not extend it.
+                drop(lease);
+                outcome
             });
-            drop(lease);
             match result {
                 Err(e) if attempt < retries && !control::cancelled() => {
                     let delay = control::backoff(attempt);
