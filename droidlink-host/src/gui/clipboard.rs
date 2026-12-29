@@ -141,17 +141,18 @@ impl Client {
                 .try_send(Work(Stamp { epoch, version }, intent))
                 .is_ok()
     }
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self) -> super::hud::Clip {
+        use super::hud::Clip;
         if !self.auto {
-            return "off";
+            return Clip::Off;
         }
         if !self.ready.load(Ordering::Acquire) {
-            return "idle";
+            return Clip::Idle;
         }
         match self.health.load(Ordering::Acquire) {
-            CONNECTED => "auto",
-            UNAVAILABLE => "unavailable",
-            _ => "waiting",
+            CONNECTED => Clip::Auto,
+            UNAVAILABLE => Clip::Unavailable,
+            _ => Clip::Waiting,
         }
     }
 }

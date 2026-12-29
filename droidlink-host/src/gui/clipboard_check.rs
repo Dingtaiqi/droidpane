@@ -198,7 +198,7 @@ pub fn run() -> Result<()> {
         "could not restore process station"
     );
     crate::report!(
-        "PASS clipboard-self-test isolated_station=true host_to_peer=1 peer_to_host=1 echoes=0 listener=true unicode=true stale_rejected=true oversized_rejected=true"
+        "PASS clipboard-self-test isolated_station=true host_to_peer=1 peer_to_host=1 echoes=0 listener=true unicode=true stale_rejected=true oversized_rejected=true wire=tcp-loopback stale_generation=true replay_rejected=true"
     );
     Ok(())
 }
@@ -238,13 +238,22 @@ fn exercise(hwnd: HWND) -> Result<()> {
         sent == first && version != initial,
         "host readback mismatch"
     );
+    let mut changes = crate::gui::input::ClipboardChanges::default();
+    changes.reset(initial);
+    changes.changed(Some(1), version);
+    changes.changed(Some(1), version);
+    ensure!(
+        changes.take(1) == (version, true) && changes.take(1) == (version, false),
+        "duplicate local update"
+    );
+    let incoming = protocol_round_trip(&sent, second)?;
     history.remember(version, &sent);
     ensure!(
         !history.publish(hwnd, version, &sent, false, || true)?,
         "unexpected return echo"
     );
     ensure!(
-        history.publish(hwnd, version, second, false, || true)?,
+        history.publish(hwnd, version, &incoming, false, || true)?,
         "missing peer update"
     );
     let latest = changed(hwnd)?;
@@ -282,4 +291,134 @@ fn exercise(hwnd: HWND) -> Result<()> {
         "rejected update changed clipboard"
     );
     Ok(())
+}
+
+// Each case uses two local, bounded blocking sockets. The real client issues
+// requests, while this endpoint checks the wire fields without sharing the
+// client state machine. Only synthetic markers enter the test connection.
+fn protocol_round_trip(host_text: &str, device_text: &str) -> Result<String> {
+    use droidlink_proto::{Header, Kind, clipboard::Client};
+    use std::net::{TcpListener, TcpStream};
+    let pair = || -> Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let local = TcpStream::connect(listener.local_addr()?)?;
+        let (remote, address) = listener.accept()?;
+        ensure!(address == local.local_addr()?, "unexpected test connection");
+        for fd in [&local, &remote] {
+            fd.set_read_timeout(Some(Duration::from_secs(3)))?;
+            fd.set_write_timeout(Some(Duration::from_secs(3)))?;
+            fd.set_nodelay(true)?;
+        }
+        Ok((local, remote))
+    };
+    let exchange = |peer: &mut TcpStream,
+                    kind,
+                    seq,
+                    version,
+                    payload: &[u8],
+                    reply,
+                    revision,
+                    bytes: &[u8]|
+     -> Result<()> {
+        let mut body = Vec::new();
+        let h = Header::receive(peer, &mut body)?;
+        h.expect(kind, 0, seq)?;
+        ensure!(
+            h.pts_us == version && body == payload,
+            "clipboard wire mismatch"
+        );
+        let mut response = Header::new(reply, 0, seq);
+        response.pts_us = revision;
+        response.send(peer, bytes)?;
+        Ok(())
+    };
+    let text = std::thread::scope(|scope| -> Result<String> {
+        let (mut local, mut peer) = pair()?;
+        let server = scope.spawn(move || -> Result<()> {
+            exchange(&mut peer, Kind::ClipOpen, 0, 0, &[], Kind::Ack, 1, &[])?;
+            exchange(
+                &mut peer,
+                Kind::ClipWrite,
+                1,
+                1,
+                host_text.as_bytes(),
+                Kind::Ack,
+                2,
+                &[],
+            )?;
+            exchange(&mut peer, Kind::ClipPoll, 2, 2, &[], Kind::Ack, 2, &[])?;
+            exchange(
+                &mut peer,
+                Kind::ClipPoll,
+                3,
+                2,
+                &[],
+                Kind::ClipUpdate,
+                3,
+                device_text.as_bytes(),
+            )?;
+            exchange(&mut peer, Kind::ClipPoll, 4, 3, &[], Kind::Ack, 3, &[])?;
+            exchange(
+                &mut peer,
+                Kind::ClipRead,
+                5,
+                3,
+                &[],
+                Kind::ClipUpdate,
+                3,
+                device_text.as_bytes(),
+            )?;
+            exchange(&mut peer, Kind::End, 0, 0, &[], Kind::Ack, 0, &[])
+        });
+        let mut link = Client::start(&mut local, None)?;
+        link.write(&mut local, host_text)?;
+        ensure!(link.poll(&mut local)?.is_none(), "write produced an echo");
+        let update = link.poll(&mut local)?.context("missing device update")?;
+        ensure!(update == device_text, "incorrect device message");
+        ensure!(link.poll(&mut local)?.is_none(), "duplicate device message");
+        ensure!(
+            link.read(&mut local)?.as_ref() == Some(&update),
+            "explicit device read mismatch"
+        );
+        link.finish(&mut local)?;
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("clipboard peer stopped"))??;
+        Ok(update)
+    })?;
+
+    for revision in [0, 1] {
+        std::thread::scope(|scope| -> Result<()> {
+            let (mut local, mut peer) = pair()?;
+            let server = scope.spawn(move || -> Result<()> {
+                exchange(&mut peer, Kind::ClipOpen, 0, 0, &[], Kind::Ack, 1, &[])?;
+                exchange(
+                    &mut peer,
+                    Kind::ClipPoll,
+                    1,
+                    1,
+                    &[],
+                    Kind::ClipUpdate,
+                    revision,
+                    device_text.as_bytes(),
+                )
+            });
+            let mut link = Client::start(&mut local, None)?;
+            let err = link
+                .poll(&mut local)
+                .err()
+                .context("stale clipboard update accepted")?;
+            server
+                .join()
+                .map_err(|_| anyhow::anyhow!("clipboard peer stopped"))??;
+            let wanted = if revision == 0 {
+                "stale clipboard generation"
+            } else {
+                "replayed clipboard update"
+            };
+            ensure!(err.to_string() == wanted, "unexpected clipboard rejection");
+            Ok(())
+        })?;
+    }
+    Ok(text)
 }

@@ -6,6 +6,8 @@
 #[cfg(any(windows, test))]
 mod color;
 #[cfg(any(windows, test))]
+mod hud;
+#[cfg(any(windows, test))]
 mod input;
 pub mod layout;
 #[cfg(any(windows, test))]
@@ -25,6 +27,8 @@ mod clipboard;
 mod decoder;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod overlay;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
@@ -106,6 +110,7 @@ mod win {
         lab_abr: bool,
         adaptive: Option<bool>,
         clipboard_auto: Option<bool>,
+        hud: bool,
         turn_screen_off: bool,
         screenshot: Option<PathBuf>,
         one_shot: bool,
@@ -151,6 +156,7 @@ mod win {
                 lab_abr: false,
                 adaptive: None,
                 clipboard_auto: None,
+                hud: false,
                 turn_screen_off: false,
                 screenshot: None,
                 one_shot: false,
@@ -198,7 +204,9 @@ mod win {
   --height PX            Video height (default 1280)
   --fps N                Target FPS (default 60)
   --bitrate BPS          Video bitrate ceiling (default 8000000)
+  --adaptive-bitrate     Use queue delay, jitter and RTT feedback (--abr)
   --no-abr               Keep the fixed video bitrate
+  --hud                  Show per-window metrics in a separate click-through overlay
   --clipboard auto|off   Sync new text in the focused live window (default off)
   --clipboard-self-test  Use a fresh, noninteractive Windows clipboard only
   --turn-screen-off      Turn off display 0 once after its first live frame
@@ -231,7 +239,7 @@ mod win {
   --live-seconds N       Stop a live session after 1..600 seconds
 
 Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
-         Alt+I statistics | Alt+P panel on/off (display 0) | Ctrl+Drag pinch
+         Alt+O HUD | Alt+I title statistics | Alt+P panel on/off (display 0) | Ctrl+Drag pinch
          Ctrl+C/V copy selection or paste | Ctrl+Shift+C/V pull/push clipboard
          Alt+M local mute | Alt+Plus / Alt+Minus volume
          Alt+R toggle recording | Alt+1/2/3 economy/balanced/original
@@ -261,7 +269,8 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "--lab-fixed" => o.lab_fixed = true,
                     "--lab-abr" => o.lab_abr = true,
                     "--no-abr" => o.adaptive = Some(false),
-                    "--abr" => o.adaptive = Some(true),
+                    "--abr" | "--adaptive-bitrate" => o.adaptive = Some(true),
+                    "--hud" => o.hud = true,
                     "--clipboard" => {
                         ensure!(o.clipboard_auto.is_none(), "choose --clipboard once");
                         i += 1;
@@ -608,6 +617,21 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             }
         }
         #[test]
+        fn hud_is_opt_in_and_independent_of_recording() {
+            assert!(!parse("--demo").unwrap().hud);
+            assert!(parse("--hud --hidden --bench-frames 32").unwrap().hud);
+            let selected = parse("--hud --displays 0,2").unwrap();
+            assert!(selected.hud && selected.record.is_none() && !selected.audio);
+        }
+        #[test]
+        fn adaptive_bitrate_alias_selects_the_live_controller() {
+            for arg in ["--abr", "--adaptive-bitrate"] {
+                assert_eq!(parse(arg).unwrap().adaptive, Some(true));
+            }
+            assert_eq!(parse("--no-abr").unwrap().adaptive, Some(false));
+            assert!(parse("--adaptive-bitrate --demo").is_none());
+        }
+        #[test]
         fn clipboard_and_power_require_the_correct_session() {
             assert!(parse("--clipboard auto --turn-screen-off").is_some());
             assert!(parse("--displays 2,0 --turn-screen-off").is_some());
@@ -847,6 +871,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     false,
                     opts.tiles.as_ref().map(|t| t.pane(index)),
                 )?;
+                if opts.hud {
+                    super::overlay::open(win.0)?;
+                }
                 super::bench::run(
                     gpu,
                     fixture.context("missing fixture")?,
@@ -879,6 +906,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             opts.tiles.as_ref().map(|t| t.pane(0)),
         )?;
         let hwnd = win.0;
+        if opts.hud {
+            super::overlay::open(hwnd)?;
+        }
         let (w, h) = window::client(hwnd)?;
         let mut renderer = D3D11Renderer::new(gpu, hwnd, w, h, opts.vsync)?;
         let mut hud = PerfHud::new(240);
@@ -934,7 +964,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                     "wrong source PNG dimensions"
                 );
                 crate::report!(
-                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume,Alt+R,Alt+1/2/3,Alt+T,Alt+N,Alt+P",
+                    "PASS hidden-ui source={fw}x{fh} png_bytes={} render={} hotkeys=Alt+F,Alt+I,Alt+S,Alt+M,Volume,Alt+R,Alt+1/2/3,Alt+T,Alt+N,Alt+P,Alt+O",
                     bytes.len(),
                     renderer.path()
                 );
@@ -950,6 +980,15 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             }
             idx += 1;
             if last_title.elapsed() >= Duration::from_millis(250) {
+                super::overlay::update(|| {
+                    super::hud::Reading::sample(
+                        &hud,
+                        None,
+                        None,
+                        RecordState::Idle,
+                        super::hud::Clip::Off,
+                    )
+                });
                 window::set_title(
                     hwnd,
                     "DroidPane",
@@ -1281,6 +1320,7 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                         record: Some(&record),
                         profile,
                         adaptive,
+                        request_idr: profile.is_some(),
                         overwrites: Some(&|| frames.dropped()),
                     },
                     |h, mode, gop, timing, total| {
@@ -1365,6 +1405,9 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
             opts.tiles.as_ref().map(|t| t.pane(index)),
         )?;
         let hwnd = win.0;
+        if opts.hud {
+            super::overlay::open(hwnd)?;
+        }
         let (w, h) = window::client(hwnd)?;
         let mut renderer = D3D11Renderer::new(gpu, hwnd, w, h, opts.vsync)?;
         let frames = Mailbox::new();
@@ -1775,8 +1818,21 @@ Hotkeys: Alt+F or F11 fullscreen | Alt+H home | Alt+B back | Alt+S PNG
                 detail.push_str(&format!(" · profile {}", current.0));
                 if opts.clipboard_auto == Some(true) {
                     detail.push_str(" · clipboard ");
-                    detail.push_str(window::clipboard_status());
+                    detail.push_str(window::clipboard_status().label());
                 }
+                super::overlay::update(|| {
+                    let skew = opts.media.speaker.as_ref().and_then(|speaker| {
+                        matches!(opts.media.status.current(), audio_link::State::Ready)
+                            .then(|| speaker.metrics()[4])
+                    });
+                    super::hud::Reading::sample(
+                        &hud,
+                        Some(mbps),
+                        skew,
+                        state,
+                        window::clipboard_status(),
+                    )
+                });
                 let progress = transfer.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(text) = progress {
                     window::set_title(hwnd, &format!("{title} · {text}"), "");

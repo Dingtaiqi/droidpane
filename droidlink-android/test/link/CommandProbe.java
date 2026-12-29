@@ -97,7 +97,46 @@ final class CommandProbe {
         check(videos==count && pongs==count,"lost or extra wire pairs");
     }
 
+    private static void idr() throws Exception {
+        ByteArrayOutputStream stream=new ByteArrayOutputStream();
+        Wire wire=new Wire(null,stream);
+        int[] calls={0};
+        try(VideoCommands c=new VideoCommands(wire,17,4_000_000)){
+            reject(c,new Frame(REQUEST_IDR,17,0,0,new byte[0]));
+            reject(c,new Frame(REQUEST_IDR,18,1,0,new byte[0]));
+            reject(c,new Frame(REQUEST_IDR,17,1,0,new byte[1]));
+            c.receive(new Frame(REQUEST_IDR,17,1,0,new byte[0]));
+            reject(c,new Frame(REQUEST_IDR,17,1,0,new byte[0]));
+            c.receive(request(1,3_000_000));
+            c.receive(new Frame(REQUEST_IDR,17,2,0,new byte[0]));
+            check(calls[0]==0,"codec touched from command reader");
+            c.apply(new VideoCommands.Encoder(){
+                public void bitrate(int n){if(n!=3_000_000)throw new AssertionError();}
+                public boolean syncFrame(){calls[0]++;return true;}
+            });
+            check(calls[0]==1 && c.bitrate()==3_000_000,"sync not rate limited");
+        }
+        try(VideoCommands c=new VideoCommands(wire,17,4_000_000)){
+            c.receive(new Frame(REQUEST_IDR,17,1,0,new byte[0]));
+            c.apply(new VideoCommands.Encoder(){
+                public void bitrate(int n){}
+                public boolean syncFrame(){throw new IllegalStateException("unsupported");}
+            });
+            c.receive(new Frame(REQUEST_IDR,17,2,0,new byte[0]));
+            c.apply(null);
+        }
+        ByteBuffer bytes=ByteBuffer.wrap(stream.toByteArray());
+        for(int[] item:new int[][]{{IDR_STATUS,1,1},{BITRATE_STATUS,1,3_000_000},{IDR_STATUS,2,0},
+                                 {IDR_STATUS,1,0},{IDR_STATUS,2,0}}){
+            header(bytes,item[0],item[1],4);
+            check(bytes.getInt()==item[2],"bad sync response or independent command sequence");
+        }
+        check(!bytes.hasRemaining(),"trailing command bytes");
+        System.out.println("JVM IDR order, independent bitrate sequence, rate limit and refusal PASS");
+    }
+
     public static void main(String[] args) throws Exception {
+        idr();
         rates();
         pairs();
         System.out.println("JVM bitrate bounds, queue limits, codec refusal and 2048 concurrent PONG/video pairs PASS");

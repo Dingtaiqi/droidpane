@@ -65,13 +65,15 @@ pub enum Kind {
     ClipWrite,
     ClipUpdate,
     ClipTrial,
+    RequestIdr,
+    IdrStatus,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 46] = [
+        const KINDS: [Kind; 48] = [
             Ping,
             Pong,
             Ack,
@@ -118,6 +120,8 @@ impl TryFrom<u8> for Kind {
             ClipWrite,
             ClipUpdate,
             ClipTrial,
+            RequestIdr,
+            IdrStatus,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -174,6 +178,8 @@ impl Header {
                 ClipOpen | ClipPoll | ClipRead => n == 0,
                 ClipWrite | ClipUpdate => (1..=MAX_CLIP as usize).contains(&n),
                 ClipTrial => n == 16,
+                RequestIdr => n == 0,
+                IdrStatus => n == 4,
                 Profile | ProfileStatus => n == 16,
                 AudioConfig => n == 16,
                 Pcm => n == audio::PACKET_BYTES,
@@ -278,6 +284,8 @@ mod tests {
             (38, Kind::ProfileStatus, 16),
             (39, Kind::AdaptiveAudio, 0),
             (40, Kind::LabAudio, 4),
+            (47, Kind::RequestIdr, 0),
+            (48, Kind::IdrStatus, 4),
         ] {
             assert_eq!(Kind::try_from(id)?, kind);
             let h = Header::new(kind, 0, 0);
@@ -287,7 +295,7 @@ mod tests {
                 assert!(h.encode(len - 1).is_err());
             }
         }
-        assert!(Kind::try_from(47).is_err());
+        assert!(Kind::try_from(49).is_err());
         Ok(())
     }
     #[test]

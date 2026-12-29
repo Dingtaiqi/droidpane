@@ -89,8 +89,12 @@ pub fn connect(input: InputQueue, upload: SyncSender<Vec<PathBuf>>, clipboard: O
         st.upload = Some(upload);
     });
 }
-pub fn clipboard_status() -> &'static str {
-    state(|s| s.clipboard.as_ref().map_or("off", Client::status))
+pub fn clipboard_status() -> super::hud::Clip {
+    state(|s| {
+        s.clipboard
+            .as_ref()
+            .map_or(super::hud::Clip::Off, Client::status)
+    })
 }
 
 pub fn power_off() -> bool {
@@ -333,6 +337,7 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
             | 0x53
             | 0x49
             | 0x50
+            | 0x4f
             | 0x4d
             | 0xbb
             | 0xbd
@@ -356,6 +361,7 @@ fn keyboard(hwnd: HWND, vk: u16, sys: bool, lp: LPARAM) -> bool {
                         0xbd | 0x6d => {
                             state(|st| st.volume_delta = (st.volume_delta - 5).max(-200))
                         }
+                        0x4f => super::overlay::toggle(hwnd),
                         0x50 => {
                             send(Action::TogglePower);
                         }
@@ -429,7 +435,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 PostQuitMessage(0);
             }
         }
+        super::overlay::READY => super::overlay::ready(),
+        WM_MOVE | WM_SHOWWINDOW => {
+            super::overlay::reposition(msg == WM_SHOWWINDOW && wp.0 == 0);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
         WM_SIZE => {
+            super::overlay::reposition(wp.0 == SIZE_MINIMIZED as usize);
             let w = (lp.0 & 0xffff) as u32;
             let h = ((lp.0 >> 16) & 0xffff) as u32;
             state(|st| {
@@ -696,6 +708,7 @@ pub fn pump_messages() -> (bool, Option<(u32, u32)>) {
 pub struct Window(pub HWND);
 impl Drop for Window {
     fn drop(&mut self) {
+        super::overlay::close();
         drop(state(|s| s.clipboard.take()));
         if let Some(pane) = state(|s| s.pane.take()) {
             pane.close();
@@ -822,6 +835,9 @@ pub fn check_hotkeys(hwnd: HWND) -> Result<()> {
         state(|s| std::mem::take(&mut s.tile) && std::mem::take(&mut s.next_monitor)),
         "layout hotkeys"
     );
+    super::overlay::check_hotkey(hwnd, || {
+        alt(0x4f);
+    })?;
     let stats = stats_enabled();
     alt(0x49);
     ensure!(stats != stats_enabled(), "Alt+I");

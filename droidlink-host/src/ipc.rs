@@ -48,6 +48,7 @@ fn request(mut conn: TcpStream, key: &str, opts: &Options) -> Result<bool> {
                 | "frame-info"
                 | "stream"
                 | "stream-bench"
+                | "abr-check"
                 | "self-test"
         )
     ) || args.contains(&"--debug-root")

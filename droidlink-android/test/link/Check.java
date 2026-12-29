@@ -34,6 +34,18 @@ public final class Check {
                 new Controls(new ControlsProbe(),17,true).apply(w,w.read());
                 return;
             }
+            if(args[0].equals("sync")){
+                try(VideoCommands c=new VideoCommands(w,17,8_000_000)){
+                    c.receive(w.read());
+                    c.apply(new VideoCommands.Encoder(){
+                        public void bitrate(int n){throw new AssertionError();}
+                        public boolean syncFrame(){return true;}
+                    });
+                    c.receive(w.read());
+                    c.apply(null);
+                }
+                return;
+            }
             if(args[0].equals("clipboard")){ClipboardProbe.interop(w);return;}
             if(args[0].equals("controls")){ControlsProbe.run(w);return;}
             if(args[0].equals("files")){

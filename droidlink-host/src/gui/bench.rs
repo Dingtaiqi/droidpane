@@ -458,6 +458,22 @@ pub fn run(
         stats.color_ok,
         "decoded color probe failed, see color_probe"
     );
+    // Both distributions have already been sorted for the text report.
+    // Exercise the optional overlay entirely outside the timed loop.
+    if super::overlay::enabled() {
+        let pair =
+            |times: &[u64]| [0.50, 0.99].map(|p| times[((count - 1) as f64 * p).round() as usize]);
+        let payload: usize = aus.iter().skip(WARMUP as usize).map(Vec::len).sum();
+        super::overlay::bench_result(super::hud::Reading {
+            fps: count as f64 / elapsed,
+            mbps: Some(payload as f64 * 8e-6 * 60.0 / count as f64),
+            decode: pair(&stats.decode),
+            present: pair(&stats.render),
+            av_us: None,
+            recording: crate::recording::State::Idle,
+            clipboard: super::hud::Clip::Off,
+        })?;
+    }
     // Isolate capture from every timed video frame.
     if let Some(path) = screenshot {
         super::renderer::Screenshots::verify(&renderer, path)?;

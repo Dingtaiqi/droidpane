@@ -286,6 +286,7 @@ pub struct StreamExtras<'a> {
     pub record: Option<&'a Feed>,
     pub profile: Option<&'a Profile>,
     pub adaptive: bool,
+    pub request_idr: bool,
     pub overwrites: Option<&'a dyn Fn() -> u64>,
 }
 impl StreamExtras<'_> {
@@ -328,6 +329,7 @@ pub fn stream_timed(
     let mut waiting_config = false;
     let mut adaptation = Adaptation::new(
         extras.adaptive,
+        extras.request_idr,
         cfg.display,
         cfg.bps,
         cfg.fps,
@@ -336,6 +338,12 @@ pub fn stream_timed(
     Header::new(Kind::Stream, cfg.display, 0).send(io, &cfg.encode()?)?;
     loop {
         crate::control::active()?;
+        // Advance even on an idle heartbeat or while waiting for a decodable GOP.
+        adaptation.tick(
+            io,
+            stats.metrics.clock.now(),
+            !updates.pending() && !waiting_config && screens.active.contains_key(&cfg.display),
+        )?;
         if adaptation.idle() && !waiting_config && screens.active.contains_key(&cfg.display) {
             updates.send(io)?;
         }
@@ -360,6 +368,7 @@ pub fn stream_timed(
                 screens.update(marker, &data)?;
                 if marker.display == cfg.display {
                     gop.reset();
+                    adaptation.reset_picture();
                     timeline = Timeline::default();
                     previous = None;
                     let mode = screens
@@ -382,6 +391,7 @@ pub fn stream_timed(
                     .ok_or_else(|| anyhow::anyhow!("inactive display configuration"))?;
                 verify_config(&data, cfg.codec, mode)?;
                 waiting_config = false;
+                adaptation.reset_picture();
                 gop.reset();
                 timeline = Timeline::default();
                 previous = None;
@@ -410,6 +420,10 @@ pub fn stream_timed(
                     adaptation.reconfigure(c.bps, c.fps, extras.drops(&stats));
                     waiting_config = true;
                 }
+                continue;
+            }
+            Kind::IdrStatus => {
+                adaptation.idr_status(marker, &data, stats.metrics.clock.now())?;
                 continue;
             }
             Kind::BitrateStatus => {
@@ -444,6 +458,14 @@ pub fn stream_timed(
         let received = stats.metrics.clock.now();
         h.expect(Kind::Video, cfg.display, stats.packets)?;
         let ready = gop.push(h, &data)?;
+        if extras.adaptive && gop.has_picture() {
+            adaptation.picture(
+                marker.pts_us,
+                received,
+                ready,
+                ready && gop.first_seq() == h.seq,
+            );
+        }
         let mut published = false;
         if ready {
             let timing = timeline.frame(
@@ -685,6 +707,100 @@ mod recovery_tests {
         );
         Ok((stats, valid, attempts))
     }
+    #[test]
+    fn missing_references_require_a_real_picture_after_the_sync_reply() -> Result<()> {
+        for codec in [0, 1] {
+            for accepted in [0u32, 1] {
+                let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let mut io = TcpStream::connect(server.local_addr()?)?;
+                io.set_nodelay(true)?;
+                let worker = std::thread::spawn(move || -> Result<()> {
+                    let mut peer = server.accept()?.0;
+                    peer.set_nodelay(true)?;
+                    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut buf = Vec::new();
+                    for seq in 1..=5 {
+                        Header::receive(&mut peer, &mut buf)?.expect(Kind::Ping, 0, seq)?;
+                        let mut p = Header::new(Kind::Pong, 0, seq);
+                        p.pts_us = 3_000_000;
+                        p.send(&mut peer, &[])?;
+                    }
+                    Header::receive(&mut peer, &mut buf)?.expect(Kind::Stream, 17, 0)?;
+                    let fields =
+                        |a: [u32; 6]| a.into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+                    Header::new(Kind::Display, 17, 0)
+                        .send(&mut peer, &fields([1, 1280, 720, 0, 1280, 720]))?;
+                    Header::new(Kind::VideoConfig, 17, 0)
+                        .send(&mut peer, &fields([codec, 1280, 720, 0, 1280, 720]))?;
+                    let (config, delta, key): (&[u8], &[u8], &[u8]) = if codec == 0 {
+                        (
+                            &[0, 0, 1, 0x67, 5, 0, 0, 1, 0x68, 5],
+                            &[0, 0, 1, 0x61, 9],
+                            &[0, 0, 1, 0x65, 9],
+                        )
+                    } else {
+                        (
+                            &[0, 0, 1, 64, 1, 9, 0, 0, 1, 66, 1, 9, 0, 0, 1, 68, 1, 9],
+                            &[0, 0, 1, 2, 1, 9],
+                            &[0, 0, 1, 38, 1, 9],
+                        )
+                    };
+                    for (seq, body) in [(0, config), (1, delta), (2, delta), (3, delta), (4, key)] {
+                        let mut stamp = Header::new(Kind::Stamp, 17, seq);
+                        stamp.pts_us = 3_000_000 + u64::from(seq) * 16_667;
+                        let mut video = Header::new(Kind::Video, 17, seq);
+                        video.pts_us = stamp.pts_us;
+                        // Deliberately lie about the key bit on a delta.
+                        video.flags = if seq == 3 { droidlink_proto::KEY } else { 0 };
+                        stamp.send(&mut peer, &stamp.pts_us.to_be_bytes())?;
+                        video.send(&mut peer, body)?;
+                        if seq == 2 {
+                            Header::receive(&mut peer, &mut buf)?.expect(
+                                Kind::RequestIdr,
+                                17,
+                                1,
+                            )?;
+                            assert!(buf.is_empty());
+                            let mut h = Header::new(Kind::IdrStatus, 17, 1);
+                            h.pts_us = stamp.pts_us + 50;
+                            h.send(&mut peer, &accepted.to_be_bytes())?;
+                        }
+                    }
+                    Header::new(Kind::End, 17, 5).send(&mut peer, &[])?;
+                    Ok(())
+                });
+                let mut visible = Vec::new();
+                let stats = stream_timed(
+                    &mut io,
+                    Config {
+                        codec,
+                        display: 17,
+                        width: 1280,
+                        height: 720,
+                        ..Default::default()
+                    },
+                    0,
+                    0,
+                    StreamExtras {
+                        adaptive: true,
+                        request_idr: true,
+                        ..Default::default()
+                    },
+                    |h, _, gop, _, _| {
+                        if let Some(g) = gop {
+                            visible.push((h.seq, g.first_seq(), g.config_len()));
+                        }
+                        Ok(true)
+                    },
+                )?;
+                worker.join().unwrap()?;
+                assert_eq!((stats.frames, stats.waiting, stats.published), (4, 3, 1));
+                assert!(matches!(visible.as_slice(),[(4,4,len)] if *len>0));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn profile_change_keeps_transport_and_requires_verified_new_descriptor() -> Result<()> {
         for valid in [true, false] {

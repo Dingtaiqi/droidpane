@@ -12,7 +12,10 @@ import static link.Wire.*;
  * the replacement has actually started on the same display.
  */
 final class VideoCommands implements AutoCloseable {
-    interface Encoder { void bitrate(int bps); }
+    interface Encoder {
+        void bitrate(int bps);
+        default boolean syncFrame(){return false;}
+    }
     interface Setup { void run() throws Exception; }
 
     private static final int LIMIT=8;
@@ -22,7 +25,9 @@ final class VideoCommands implements AutoCloseable {
     private final ArrayBlockingQueue<Frame> requests=new ArrayBlockingQueue<>(LIMIT);
     private volatile IOException failure;
     private volatile boolean closed;
-    private int next=1,nextProfile=1,rate;
+    private int next=1,nextProfile=1,nextSync=1,rate;
+    private long lastSync;
+    private boolean syncSeen;
     private Frame profileRequest;
     private VideoProfile current,staged;
 
@@ -67,6 +72,12 @@ final class VideoCommands implements AutoCloseable {
             if(++nextProfile==0)nextProfile=1;
             return;
         }
+        if(frame.type==REQUEST_IDR){
+            frame.expect(REQUEST_IDR,display,nextSync);
+            check(frame.data.length==0 && requests.offer(frame),"invalid sync queue");
+            if(++nextSync==0)nextSync=1;
+            return;
+        }
         frame.expect(BITRATE,display,next);
         check(frame.data.length==4 && requests.offer(frame),"invalid bitrate queue");
         if(++next==0)next=1;
@@ -89,6 +100,22 @@ final class VideoCommands implements AutoCloseable {
                     return true;
                 }
                 reply(false);
+                continue;
+            }
+            if(frame.type==REQUEST_IDR){
+                int accepted=0;
+                long now=System.nanoTime();
+                if(encoder!=null && (!syncSeen || now-lastSync>=400_000_000L)){
+                    lastSync=now;
+                    syncSeen=true;
+                    try {
+                        if(encoder.syncFrame())accepted=1;
+                    }catch(RuntimeException unsupported){/* periodic IDRs remain available */}
+                }
+                // Submission is not proof of an IDR. Only an access unit
+                // carrying a verified random-access picture can resume a GOP.
+                wire.send(IDR_STATUS,0,display,frame.seq,System.nanoTime()/1000,
+                        ByteBuffer.allocate(4).putInt(accepted).array(),4);
                 continue;
             }
             int requested=ByteBuffer.wrap(frame.data).getInt();

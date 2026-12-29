@@ -312,6 +312,7 @@ fn protocol() -> Result<()> {
         })?;
     }
     for (kind, n) in [
+        (Kind::RequestIdr, 0),
         (Kind::Profile, 16),
         (Kind::AdaptiveAudio, 0),
         (Kind::LabAudio, 4),
@@ -335,6 +336,17 @@ fn main() -> Result<()> {
     let dir = Work(path);
     protocol()?;
     clipboard()?;
+    jvm("sync", |io| {
+        for (seq, want) in [(1, 1u32), (2, 0u32)] {
+            Header::new(Kind::RequestIdr, 17, seq).send(io, &[])?;
+            let mut data = Vec::new();
+            let ack = Header::receive(io, &mut data)?;
+            ack.expect(Kind::IdrStatus, 17, seq)?;
+            ensure!(ack.pts_us != 0 && data == want.to_be_bytes());
+        }
+        Ok(())
+    })?;
+    println!("PASS Rust/JVM REQUEST_IDR/IDR_STATUS submission and refusal");
     controls()?;
     media()?;
     files(&dir.0)

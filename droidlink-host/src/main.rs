@@ -1,4 +1,6 @@
 mod abr;
+#[path = "abr/simulation.rs"]
+mod abr_sim;
 mod adaptation;
 mod adb;
 mod audio_link;
@@ -33,6 +35,7 @@ use session::Session;
 const USAGE: &str = "droidlink [--serial SERIAL] [--display ID] [--jar FILE] COMMAND
 
 Offline
+  abr-check [cycles]                offline jitter/queue/IDR simulation as CSV
   self-test [--stress] [frames]                 TCP + touch + transfer (+ Windows mapping)
   frame-info NAME                    Windows read-only frame inspector
 Read-only ADB (never deploys)
@@ -52,7 +55,7 @@ Agent (temporary shell JAR, no root)
   stream [options]                   continuous until Ctrl+C
   stream-bench [--seconds N] [options]   1..600 seconds, default 5
      options: [--width PX] [--height PX] [--fps N] [--bitrate BPS]
-              [--codec h264|hevc] [--retries N] [--no-abr] [--turn-screen-off]
+              [--codec h264|hevc] [--retries N] [--adaptive-bitrate | --no-abr] [--turn-screen-off]
               [--record FILE.mp4 | --record-dir DIR] [--record-format mp4|fmp4] [--audio]
               [--audio-mode legacy|adaptive]
   ipc                               local Python client endpoint
@@ -165,7 +168,7 @@ impl Options {
                     adaptive = false;
                     options = rest;
                 }
-                ["--abr", rest @ ..] => {
+                ["--abr" | "--adaptive-bitrate", rest @ ..] => {
                     adaptive = true;
                     options = rest;
                 }
@@ -241,6 +244,7 @@ impl Options {
         let extras = video::StreamExtras {
             record: recording.as_ref().map(|r| &r.feed),
             adaptive,
+            request_idr: self.jar.is_none(),
             overwrites: None,
             profile: None,
         };
@@ -410,6 +414,8 @@ impl Options {
     fn execute(&self, args: &[&str]) -> Result<String> {
         match args {
             [] | ["--help"] | ["help"] => Ok(USAGE.to_string()),
+            ["abr-check"] => abr_sim::run(16),
+            ["abr-check", cycles] => abr_sim::run(cycles.parse()?),
             ["self-test"] => offline::run(512, false),
             ["self-test", "--stress"] => offline::run(4096, true),
             ["self-test", "--stress", n] => offline::run(n.parse()?, true),

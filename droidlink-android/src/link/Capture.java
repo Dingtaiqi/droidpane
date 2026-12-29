@@ -128,10 +128,18 @@ final class Capture {
             commands.started(screens,video,width,height);
             MediaCodec encoder=pipe.encoder;
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
-            VideoCommands.Encoder rates=requested->{
-                android.os.Bundle parameters=new android.os.Bundle();
-                parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,requested);
-                encoder.setParameters(parameters);
+            VideoCommands.Encoder rates=new VideoCommands.Encoder(){
+                @Override public void bitrate(int requested){
+                    android.os.Bundle parameters=new android.os.Bundle();
+                    parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,requested);
+                    encoder.setParameters(parameters);
+                }
+                @Override public boolean syncFrame(){
+                    android.os.Bundle parameters=new android.os.Bundle();
+                    parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);
+                    encoder.setParameters(parameters);
+                    return true;
+                }
             };
             while(video.running()){
                 if(commands.apply(rates))return;
