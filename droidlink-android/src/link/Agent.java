@@ -38,13 +38,16 @@ public final class Agent {
             case TOUCH: new Input(r.display,null).run(w,r);break;
             case LIVE_TOUCH:
                 channel.setSoTimeout(0);
-                new Input(r.display,expectedLab).runLive(w,r);
+                new Input(r.display,expectedLab).runLive(w,r,channel);
                 break;
             case AUDIO: case ADAPTIVE_AUDIO: case LAB_AUDIO:
                 Playback.stream(w,r,expectedLab);break;
             case STREAM:
                 channel.setSoTimeout(0);
                 Capture.stream(w,r,expectedLab);break;
+            case CLIP_OPEN: case CLIP_TRIAL:
+                channel.setSoTimeout(r.type==CLIP_TRIAL?6000:30000);
+                ClipboardService.serve(w,r);break;
             case PUSH: case PULL: case GET_CLIP: case SET_CLIP: Data.run(w,r);break;
             default: throw new IOException("unknown request");
         }

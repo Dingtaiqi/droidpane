@@ -1,5 +1,6 @@
 //! DroidLink wire v1. All integers use network byte order.
 pub mod audio;
+pub mod clipboard;
 pub mod controls;
 pub mod file;
 pub mod gop;
@@ -58,13 +59,19 @@ pub enum Kind {
     ProfileStatus,
     AdaptiveAudio,
     LabAudio,
+    ClipOpen,
+    ClipPoll,
+    ClipRead,
+    ClipWrite,
+    ClipUpdate,
+    ClipTrial,
 }
 
 impl TryFrom<u8> for Kind {
     type Error = anyhow::Error;
     fn try_from(x: u8) -> Result<Self> {
         use Kind::*;
-        const KINDS: [Kind; 40] = [
+        const KINDS: [Kind; 46] = [
             Ping,
             Pong,
             Ack,
@@ -105,6 +112,12 @@ impl TryFrom<u8> for Kind {
             ProfileStatus,
             AdaptiveAudio,
             LabAudio,
+            ClipOpen,
+            ClipPoll,
+            ClipRead,
+            ClipWrite,
+            ClipUpdate,
+            ClipTrial,
         ];
         KINDS
             .get(usize::from(x).wrapping_sub(1))
@@ -158,6 +171,9 @@ impl Header {
                 ScreenPower => n == 1,
                 Audio | AdaptiveAudio => n == 0,
                 LabAudio => n == 4,
+                ClipOpen | ClipPoll | ClipRead => n == 0,
+                ClipWrite | ClipUpdate => (1..=MAX_CLIP as usize).contains(&n),
+                ClipTrial => n == 16,
                 Profile | ProfileStatus => n == 16,
                 AudioConfig => n == 16,
                 Pcm => n == audio::PACKET_BYTES,
@@ -271,7 +287,7 @@ mod tests {
                 assert!(h.encode(len - 1).is_err());
             }
         }
-        assert!(Kind::try_from(41).is_err());
+        assert!(Kind::try_from(47).is_err());
         Ok(())
     }
     #[test]

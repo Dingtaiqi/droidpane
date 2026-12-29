@@ -9,7 +9,8 @@ final class Wire {
         KEY=22,TEXT=23,COPY=24,CLIP_TEXT=25,REJECTED=26,SCROLL=27,PASTE=28,
         VIDEO_CONFIG=29,CANCEL_TOUCH=30,AUDIO=31,AUDIO_CONFIG=32,PCM=33,
         BITRATE=34,BITRATE_STATUS=35,SCREEN_POWER=36,
-        PROFILE=37,PROFILE_STATUS=38,ADAPTIVE_AUDIO=39,LAB_AUDIO=40;
+        PROFILE=37,PROFILE_STATUS=38,ADAPTIVE_AUDIO=39,LAB_AUDIO=40,
+        CLIP_OPEN=41,CLIP_POLL=42,CLIP_READ=43,CLIP_WRITE=44,CLIP_UPDATE=45,CLIP_TRIAL=46;
     static final int CHUNK=256*1024, MAX=8*1024*1024;
     final DataInputStream in;
     final DataOutputStream out;
@@ -44,13 +45,14 @@ final class Wire {
             case PING: case ACK: case END: case GET_CLIP: case SET_CLIP: valid=n==0;break;
             case STREAM: valid=n==24;break;
             case FILE_PUT: case FILE_GET: valid=n>=10 && n<=4105;break;
+            case CLIP_OPEN: case CLIP_READ: case CLIP_POLL:
             case PROCEED: case LIVE_TOUCH: case COPY: case CANCEL_TOUCH: valid=n==0;break;
             case AUDIO: case ADAPTIVE_AUDIO: valid=n==0;break;
             case BITRATE: case LAB_AUDIO: valid=n==4;break;
-            case PROFILE: valid=n==16;break;
+            case CLIP_TRIAL: case PROFILE: valid=n==16;break;
             case SCREEN_POWER: valid=n==1;break;
             case KEY: valid=n==8;break;
-            case TEXT: case PASTE: valid=n>0 && n<=CHUNK;break;
+            case CLIP_WRITE: case TEXT: case PASTE: valid=n>0 && n<=CHUNK;break;
             case SCROLL: valid=n==16;break;
             case TOUCH: valid=n>=13 && n<=94 && (n-4)%9==0;break;
             case PUSH: case PULL: valid=n>=1 && n<=4096;break;

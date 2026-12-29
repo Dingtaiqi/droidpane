@@ -18,6 +18,8 @@ java -cp "$BUILD/classes:$OUT/test" link.ScreenProbe
 java -cp "$BUILD/classes:$OUT/test" link.VideoProbe
 java -cp "$BUILD/classes:$OUT/test" link.CommandProbe
 java -cp "$BUILD/classes:$OUT/test" link.ControlsProbe
+java -cp "$BUILD/classes:$OUT/test" link.ClipboardProbe
+java -cp "$BUILD/classes:$OUT/test" link.LeaseProbe
 java -cp "$BUILD/classes:$OUT/test" link.AudioProbe
 java -cp "$BUILD/classes:$OUT/test" link.ProfileProbe
 jar --create --date=2024-01-01T00:00:00Z --file "$BUILD/classes.jar" -C "$BUILD/classes" .

@@ -1,10 +1,7 @@
 package link;
 
 import android.content.ClipData;
-import android.content.ClipDescription;
-import android.os.IBinder;
 import java.io.*;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -14,44 +11,26 @@ final class Data {
     private static String utf8(byte[] bytes) throws Exception {
         return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
     }
-    private static Object clipboard(String name,ClipData value) throws Exception {
-        Object binder=Class.forName("android.os.ServiceManager")
-            .getMethod("getService",String.class).invoke(null,"clipboard");
-        Object service=Class.forName("android.content.IClipboard$Stub")
-            .getMethod("asInterface",IBinder.class).invoke(null,binder);
-        int user=(Integer)Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
-        for(Method m:Class.forName("android.content.IClipboard").getMethods()){
-            if(!m.getName().equals(name))continue;
-            Class<?>[] types=m.getParameterTypes();Object[] args=new Object[types.length];
-            int strings=0,ints=0;
-            for(int i=0;i<types.length;i++){
-                if(types[i]==ClipData.class)args[i]=value;
-                else if(types[i]==String.class)args[i]=strings++==0?"com.android.shell":null;
-                else if(types[i]==int.class)args[i]=ints++==0?user:0;
-                else throw new IOException("unsupported clipboard API");
-            }
-            return m.invoke(service,args);
-        }
-        throw new IOException("clipboard API not available");
-    }
-    static void putText(String text) throws Exception {
-        clipboard("setPrimaryClip",ClipData.newPlainText("DroidPane",text));
-        // A successful binder return is also possible when the system silently
-        // declines the write. Never acknowledge success or paste stale data.
-        check(text.equals(plainText(currentClip())),"clipboard unavailable");
+    static void putText(String text) throws IOException {
+        try(ClipboardSync.Port port=ClipboardService.open()){
+            port.write(text);
+        }catch(Exception failure){throw new IOException("clipboard write rejected");}
     }
     static ClipData currentClip() throws Exception {
-        return (ClipData)clipboard("getPrimaryClip",null);
+        return new ClipboardService.BinderPort().current();
     }
     static long clipTimestamp() throws Exception {
-        ClipDescription description=(ClipDescription)clipboard("getPrimaryClipDescription",null);
-        return description==null?-1:description.getTimestamp();
+        return new ClipboardService.BinderPort().stamp();
     }
     static String plainText(ClipData clip) throws IOException {
-        check(clip!=null && clip.getItemCount()>0,"no clipboard text");
-        CharSequence text=clip.getItemAt(0).getText();
-        check(text!=null && text.length()<=CHUNK,"unavailable clipboard text");
-        return text.toString();
+        String text=ClipboardService.text(clip);
+        check(text!=null,"no clipboard text");
+        return text;
+    }
+    static byte[] readText() throws IOException {
+        try(ClipboardSync.Port port=ClipboardService.open()){
+            return ClipboardSync.encode(port.read());
+        }catch(Exception failure){throw new IOException("clipboard read rejected");}
     }
     static void run(Wire w,Frame f) throws Exception {
         f.expect(f.type,0,0);
@@ -61,7 +40,7 @@ final class Data {
             putText(utf8(buf.toByteArray()));
             w.empty(ACK,0,0);
         } else if(f.type==GET_CLIP){
-            byte[] bytes=plainText(currentClip()).getBytes(StandardCharsets.UTF_8);
+            byte[] bytes=readText();
             w.transmit(new ByteArrayInputStream(bytes),CHUNK);
         } else {
             File path=new File(utf8(f.data));

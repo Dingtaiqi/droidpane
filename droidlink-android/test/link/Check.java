@@ -34,6 +34,7 @@ public final class Check {
                 new Controls(new ControlsProbe(),17,true).apply(w,w.read());
                 return;
             }
+            if(args[0].equals("clipboard")){ClipboardProbe.interop(w);return;}
             if(args[0].equals("controls")){ControlsProbe.run(w);return;}
             if(args[0].equals("files")){
                 try{FilesV2.run(w,w.read());}

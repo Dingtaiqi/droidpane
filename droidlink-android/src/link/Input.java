@@ -25,7 +25,8 @@ final class Input implements Controls.Target {
     private final Object manager;
     private long down;
     private MotionEvent last;
-    private Screens.Panel panel;
+    private PanelLease panel;
+    private android.net.LocalSocket controlSocket;
 
     Input(int display,String expectedLab) throws Exception {
         boundDisplay=display;
@@ -176,7 +177,12 @@ final class Input implements Controls.Target {
         check(display==0 && boundDisplay==0 && !initial.lab(),"default display required");
         if(!on)verify(display);
         if(panel==null){
-            panel=reader.panel();
+            if(on)return;
+            check(controlSocket!=null,"persistent input required");
+            panel=new PanelLease(reader.panel(),
+                    ()->new android.net.LocalServerSocket("droidpane-panel-0"),
+                    ()->{try {controlSocket.close();} catch(java.io.IOException ignored){}},
+                    6000);
             Runtime.getRuntime().addShutdownHook(new Thread(panel::close));
         }
         panel.set(on);
@@ -192,7 +198,8 @@ final class Input implements Controls.Target {
         }
     }
 
-    void runLive(Wire wire, Frame start) throws Exception {
+    void runLive(Wire wire, Frame start,android.net.LocalSocket socket) throws Exception {
+        controlSocket=socket;
         Gesture g=new Gesture();
         int display=start.display,seq=0;
         Controls controls=new Controls(this,display,initial.lab());
@@ -202,6 +209,7 @@ final class Input implements Controls.Target {
                 Frame frame;
                 try { frame=wire.read(); }
                 catch(java.io.EOFException eof) { break; }
+                if(panel!=null)panel.heartbeat();
                 if(frame.type==PING){
                     wire.send(PONG,0,0,frame.seq,System.nanoTime()/1000,new byte[0],0);
                     continue;
@@ -221,8 +229,8 @@ final class Input implements Controls.Target {
                 }
             }
         } finally {
-            try {cancel();}
-            finally {if(panel!=null)panel.close();}
+            if(panel!=null)panel.close();
+            cancel();
         }
     }
 }

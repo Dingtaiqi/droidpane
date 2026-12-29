@@ -238,6 +238,25 @@ fn media() -> Result<()> {
     );
     Ok(())
 }
+fn clipboard() -> Result<()> {
+    jvm("clipboard", |io| {
+        let mut c = droidlink_proto::clipboard::Client::start(io, None)?;
+        ensure!(c.poll(io)?.is_none());
+        let text = "😀".repeat(droidlink_proto::MAX_CLIP as usize / 4);
+        c.write(io, &text)?;
+        c.write(io, &text)?;
+        ensure!(c.poll(io)?.is_none());
+        let remote = "local\n设备 😀 ";
+        ensure!(c.poll(io)?.as_deref() == Some(remote));
+        ensure!(c.poll(io)?.is_none());
+        ensure!(c.read(io)?.as_deref() == Some(remote));
+        c.finish(io)
+    })?;
+    println!(
+        "PASS Rust/JVM clipboard: maximum UTF-8, two-way generations, no initial export or echoes"
+    );
+    Ok(())
+}
 fn protocol() -> Result<()> {
     jvm("wire", |io| {
         for (kind, n) in [
@@ -315,6 +334,7 @@ fn main() -> Result<()> {
     fs::create_dir(&path)?;
     let dir = Work(path);
     protocol()?;
+    clipboard()?;
     controls()?;
     media()?;
     files(&dir.0)
